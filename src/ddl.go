@@ -41,6 +41,7 @@ create table if not exists rt_outbox (
   txid     xid8  not null,
   payload  jsonb not null
 );
+alter table rt_outbox add column if not exists at timestamptz not null default now(); -- written: the trim keeps the recent ones
 create table if not exists rt_idempotency (
   tenant     text        not null,
   key        text        not null,

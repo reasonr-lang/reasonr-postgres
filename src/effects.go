@@ -175,6 +175,32 @@ func (s *Store) gapClosed(g port.Position, xmin, xmax uint64) bool {
 	return true
 }
 
+// trimBatch is the number of outbox entries one delete of Trim takes: a
+// long backlog does not hold one long transaction.
+const trimBatch = 10000
+
+// Trim deletes the outbox entries at positions up to upto written before
+// before, except the positions of dead letters (port.OutboxTrimmer).
+// Positions up to a consumer's cursor are final, so Read's gap fences do
+// not see the deleted ones.
+func (s *Store) Trim(ctx context.Context, upto port.Position, before time.Time) (int64, error) {
+	var total int64
+	for {
+		tag, err := s.pool.Exec(ctx, `delete from rt_outbox where position in (
+			select o.position from rt_outbox o
+			where o.position <= $1 and o.at < $2
+			  and not exists (select 1 from rt_dead_letters d where d.position = o.position)
+			order by o.position limit $3)`, int64(upto), before, trimBatch)
+		if err != nil {
+			return total, err
+		}
+		total += tag.RowsAffected()
+		if tag.RowsAffected() < trimBatch {
+			return total, nil
+		}
+	}
+}
+
 // Wait waits for an outbox entry after the position after
 // (port.Outbox): LISTEN reasonr_outbox, with a check every second in
 // case a notification is lost.

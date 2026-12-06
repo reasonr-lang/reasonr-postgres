@@ -46,6 +46,7 @@ var (
 	_ port.AsyncProjections = (*Store)(nil)
 	_ port.TimerStore       = (*Store)(nil)
 	_ port.Outbox           = (*Store)(nil)
+	_ port.OutboxTrimmer    = (*Store)(nil)
 	_ port.EventLog         = (*Store)(nil)
 	_ port.Requests         = (*Store)(nil)
 	_ port.Transfer         = (*Store)(nil)
