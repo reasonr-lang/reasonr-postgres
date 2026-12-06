@@ -3,7 +3,10 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -236,6 +239,70 @@ func (s *Store) Apply(ctx context.Context, tenant port.Tenant, pos port.Position
 		return err
 	})
 	return conflict(err)
+}
+
+var _ port.BatchProjections = (*Store)(nil)
+
+// ApplyBatch applies the asynchronous projection rows of several units of
+// work in one transaction and one round trip (port.BatchProjections): each
+// row by the rules of applyRow — written only if its position is greater
+// than the row's version and its deletion mark — as conditional
+// statements in a pipeline, and each tenant's last position recorded.
+func (s *Store) ApplyBatch(ctx context.Context, batch []port.ProjectionBatch) error {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		b := &pgx.Batch{}
+		for _, part := range batch {
+			tenant := string(part.Tenant)
+			b.Queue("select set_config('reasonr.tenant', $1, true)", tenant)
+			for i := range part.Rows {
+				queueRow(b, tenant, &part.Rows[i])
+			}
+			b.Queue(`insert into rt_applied (tenant, position) values ($1, $2)
+				on conflict (tenant) do update set position = greatest(rt_applied.position, excluded.position)`, tenant, int64(part.Position))
+		}
+		return tx.SendBatch(s.withTx(ctx, tx), b).Close()
+	})
+	return conflict(err)
+}
+
+// queueRow queues the statements of a batch row.
+func queueRow(b *pgx.Batch, tenant string, r *port.ProjectionRow) {
+	t, pos := r.Table, int64(r.Pos)
+	if r.Delete {
+		b.Queue("delete from "+tableName(t)+" where tenant = $1 and id = $2 and version < $3", tenant, r.Row.ID, pos)
+		b.Queue(`insert into rt_deleted (tenant, type, id, version) values ($1, $2, $3, $4)
+			on conflict (tenant, type, id) do update set version = greatest(rt_deleted.version, excluded.version)`, tenant, t.Type, r.Key, pos)
+		return
+	}
+	cols := []string{"tenant", "id", "version", "state"}
+	args := []any{tenant, r.Row.ID, pos, r.Row.State}
+	if t.Personal {
+		cols = append(cols, "sealed", "subjects")
+		args = append(args, nullJSON(r.Row.Sealed), subjectTexts(r.Row.Subjects))
+	}
+	for i, k := range t.Keys {
+		cols = append(cols, k.Name)
+		var v any
+		if i < len(r.Row.Keys) {
+			v = r.Row.Keys[i]
+		}
+		args = append(args, v)
+	}
+	vals := make([]string, len(cols))
+	set := make([]string, 0, len(cols)-2)
+	for i, col := range cols {
+		vals[i] = "$" + strconv.Itoa(i+1)
+		if i >= 2 {
+			set = append(set, col+" = excluded."+col)
+		}
+	}
+	args = append(args, t.Type, r.Key)
+	n := len(args)
+	b.Queue(fmt.Sprintf(`insert into %s (%s) select %s
+		where not exists (select 1 from rt_deleted where tenant = $1 and type = $%d and id = $%d and version >= $3)
+		on conflict (tenant, id) do update set %s where %s.version < excluded.version`,
+		tableName(t), strings.Join(cols, ", "), strings.Join(vals, ", "), n-1, n, strings.Join(set, ", "), tableName(t)), args...)
+	b.Queue("delete from rt_deleted where tenant = $1 and type = $2 and id = $3 and version < $4", tenant, t.Type, r.Key, pos)
 }
 
 // applyRow applies a row of an asynchronous projection at position pos by
