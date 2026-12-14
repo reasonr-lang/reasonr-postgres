@@ -38,3 +38,46 @@ func TestUniqueDuplicates(t *testing.T) {
 		t.Fatalf("schema versions %d: %v", n, err)
 	}
 }
+
+// TestPlanSchema: the plan of a schema change lists its statements, a
+// row's repeated statement once with its count, and changes nothing: the
+// tables it would create are not there after it; the change then made
+// lists nothing more to do.
+func TestPlanSchema(t *testing.T) {
+	ctx := context.Background()
+	pool := testPool(t, false)
+	s := New(pool, Options{})
+	l := porttest.Layout()
+	plan, err := s.PlanSchema(ctx, l, []port.Tenant{porttest.T1}, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creates := 0
+	for _, step := range plan.Steps {
+		if strings.HasPrefix(strings.ToLower(step.Statement), "create table") {
+			creates++
+		}
+		if step.Times < 1 {
+			t.Errorf("a step ran %d times: %s", step.Times, step.Statement)
+		}
+	}
+	if creates == 0 {
+		t.Fatalf("no table in the plan: %+v", plan.Steps)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, "select count(*) from information_schema.tables where table_schema = current_schema() and table_name not like 'rt\\_%'").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the plan made %d tables (%v)", n, err)
+	}
+	if err := s.EnsureSchema(ctx, l, []port.Tenant{porttest.T1}, keep); err != nil {
+		t.Fatal(err)
+	}
+	again, err := s.PlanSchema(ctx, l, []port.Tenant{porttest.T1}, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range again.Steps {
+		if strings.HasPrefix(strings.ToLower(step.Statement), "create table") {
+			t.Errorf("made already, planned again: %s", step.Statement)
+		}
+	}
+}

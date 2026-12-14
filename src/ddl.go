@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/tycheg/reasonr-engine/port"
 )
@@ -518,4 +520,64 @@ func ensureTextIndex(ctx context.Context, tx pgx.Tx, t *port.Table, ix *port.Ind
 	}
 	_, err = tx.Exec(ctx, fmt.Sprintf("create index %s on %s using gin (%s)", iname, tableName(t), textVector(ix.Columns[0])))
 	return err
+}
+
+// PlanSchema is what EnsureSchema would do (port.SchemaPlanner, reasonrd
+// migrate --plan): the same change in a transaction that is rolled back,
+// each statement recorded with its time, then the rows the change rewrites
+// after it counted. Run it against a copy of production (a drill's
+// restore): its statements take their locks while they run.
+func (s *Store) PlanSchema(ctx context.Context, l *port.Layout, tenants []port.Tenant, rewrite port.Rewriter) (*port.SchemaPlan, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1), set_config('reasonr.tenant', '*', true)", int64(ddlLock)); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, runtimeDDL); err != nil {
+		return nil, fmt.Errorf("postgres: system tables: %w", err)
+	}
+	plan := &port.SchemaPlan{Rewrite: map[string]int64{}}
+	rtx := recordingTx{Tx: tx, plan: plan}
+	tctx := s.withTx(ctx, rtx)
+	for i := range l.Tables {
+		if err := s.ensureTable(tctx, rtx, l, &l.Tables[i], tenants, rewrite); err != nil {
+			return nil, err
+		}
+	}
+	for _, name := range l.Rewrite {
+		for i := range l.Tables {
+			if t := &l.Tables[i]; t.Type == name {
+				var n int64
+				if err := tx.QueryRow(ctx, "select count(*) from "+tableName(t)).Scan(&n); err != nil {
+					return nil, err
+				}
+				plan.Rewrite[tableName(t)] = n
+			}
+		}
+	}
+	return plan, nil
+}
+
+// recordingTx records the statements a schema change executes, a repeated
+// one (a row's rewrite) as one step.
+type recordingTx struct {
+	pgx.Tx
+	plan *port.SchemaPlan
+}
+
+func (r recordingTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	start := time.Now()
+	tag, err := r.Tx.Exec(ctx, sql, args...)
+	took := time.Since(start)
+	sql = strings.Join(strings.Fields(sql), " ")
+	if n := len(r.plan.Steps); n > 0 && r.plan.Steps[n-1].Statement == sql {
+		r.plan.Steps[n-1].Times++
+		r.plan.Steps[n-1].Took += took
+	} else {
+		r.plan.Steps = append(r.plan.Steps, port.SchemaStep{Statement: sql, Times: 1, Took: took})
+	}
+	return tag, err
 }
