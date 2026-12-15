@@ -14,6 +14,10 @@ import (
 // forget log stays too, as in MongoDB: it is an audit record for a replay
 // after a restore from a backup (decision 13 of RFC §20).
 func (s *Store) DropTenant(ctx context.Context, tenant port.Tenant) error {
+	return retried(ctx, func() error { return s.dropTenant(ctx, tenant) })
+}
+
+func (s *Store) dropTenant(ctx context.Context, tenant port.Tenant) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "select set_config('reasonr.tenant', $1, true)", string(tenant)); err != nil {
 			return err

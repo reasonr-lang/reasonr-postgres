@@ -9,9 +9,13 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # The support matrix (plan 0042 §6): every major version production may run.
+    strategy:
+      matrix:
+        postgres: ["17", "18", "19"]
     services:
       postgres:
-        image: postgres:19
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: reasonr
           POSTGRES_PASSWORD: reasonr
