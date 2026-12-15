@@ -194,7 +194,14 @@ func (e *SchemaError) Error() string { return "postgres: model " + e.Model + ": 
 // idempotent and runs in one transaction under an advisory lock; then the
 // rows of l.Rewrite are brought to the model (reseal.go).
 func (s *Store) EnsureSchema(ctx context.Context, l *port.Layout, tenants []port.Tenant, rewrite port.Rewriter) error {
-	if err := retried(ctx, func() error { return s.changeSchema(ctx, l, tenants, rewrite) }); err != nil {
+	var jobs []indexJob
+	if err := retried(ctx, func() error {
+		jobs = nil
+		return s.changeSchema(context.WithValue(ctx, laterKey{}, &jobs), l, tenants, rewrite)
+	}); err != nil {
+		return err
+	}
+	if err := s.buildIndexes(ctx, jobs); err != nil {
 		return err
 	}
 	return s.resealModel(ctx, l, tenants, rewrite)
@@ -285,8 +292,14 @@ create policy tenant_isolation on %[1]s
 	}
 	if t.Personal {
 		// Rows with a subject's data for forget (RFC §20).
-		if _, err := tx.Exec(ctx, fmt.Sprintf("create index if not exists %s on %s using gin (subjects)", subjectsIndex(t), name)); err != nil {
-			return fmt.Errorf("postgres: the subject index of %s: %w", name, err)
+		var exists bool
+		if err := tx.QueryRow(ctx, "select to_regclass($1) is not null", subjectsIndex(t)).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if err := createIndex(ctx, tx, len(cols) > 0, false, subjectsIndex(t), fmt.Sprintf("index %%s on %s using gin (subjects)", name)); err != nil {
+				return fmt.Errorf("postgres: the subject index of %s: %w", name, err)
+			}
 		}
 	}
 	added := false
@@ -322,7 +335,7 @@ create policy tenant_isolation on %[1]s
 	}
 	for i := range t.Indexes {
 		plan, _ := s.plans.For(t, &t.Indexes[i])
-		if err := ensureIndex(ctx, tx, l.Model, t, &t.Indexes[i], plan); err != nil {
+		if err := ensureIndex(ctx, tx, l.Model, t, &t.Indexes[i], plan, len(cols) > 0); err != nil {
 			return err
 		}
 	}
@@ -404,13 +417,13 @@ func backfill(ctx context.Context, tx pgx.Tx, t *port.Table, hasSealed bool, ten
 	return nil
 }
 
-func ensureIndex(ctx context.Context, tx pgx.Tx, model string, t *port.Table, ix *port.Index, plan port.Plan) error {
+func ensureIndex(ctx context.Context, tx pgx.Tx, model string, t *port.Table, ix *port.Index, plan port.Plan, existing bool) error {
 	iname := indexName(t, ix)
 	if ix.Text {
 		if plan.Using != "" && plan.Using != "gin" {
 			return &SchemaError{Model: model, Msg: fmt.Sprintf("index %s.%s: a text index is built using gin, not %s", t.Type, ix.Source, plan.Using)}
 		}
-		return ensureTextIndex(ctx, tx, t, ix, iname)
+		return ensureTextIndex(ctx, tx, t, ix, iname, existing)
 	}
 	using := plan.Using
 	if using == "" {
@@ -447,14 +460,9 @@ func ensureIndex(ctx context.Context, tx pgx.Tx, model string, t *port.Table, ix
 	if slices.Equal(have, want) && method != nil && *method == using {
 		return nil
 	}
-	if have != nil {
-		if _, err := tx.Exec(ctx, "drop index "+iname); err != nil {
-			return err
-		}
-	}
+	replace := have != nil
 	if using != "btree" {
-		_, err := tx.Exec(ctx, fmt.Sprintf("create index %s on %s using %s (%s)", iname, tableName(t), using, strings.Join(want, ", ")))
-		return err
+		return createIndex(ctx, tx, existing, replace, iname, fmt.Sprintf("index %%s on %s using %s (%s)", tableName(t), using, strings.Join(want, ", ")))
 	}
 	cols := []string{"tenant"}
 	for i, c := range ix.Columns {
@@ -466,8 +474,7 @@ func ensureIndex(ctx context.Context, tx pgx.Tx, model string, t *port.Table, ix
 	}
 	if !ix.Unique {
 		cols = append(cols, "id")
-		_, err := tx.Exec(ctx, fmt.Sprintf("create index %s on %s (%s)", iname, tableName(t), strings.Join(cols, ", ")))
-		return err
+		return createIndex(ctx, tx, existing, replace, iname, fmt.Sprintf("index %%s on %s (%s)", tableName(t), strings.Join(cols, ", ")))
 	}
 	// Before a unique index — a duplicate check: the error lists the repeated
 	// values so that a manual migration fixes them.
@@ -500,14 +507,13 @@ func ensureIndex(ctx context.Context, tx pgx.Tx, model string, t *port.Table, ix
 		return &SchemaError{Model: model, Msg: fmt.Sprintf("the unique index %s.%s cannot be created: repeated values %s",
 			t.Type, ix.Name, strings.Join(dups, "; "))}
 	}
-	_, err = tx.Exec(ctx, fmt.Sprintf("create unique index %s on %s (%s)", iname, tableName(t), strings.Join(cols, ", ")))
-	return err
+	return createIndex(ctx, tx, existing, replace, iname, fmt.Sprintf("unique index %%s on %s (%s)", tableName(t), strings.Join(cols, ", ")))
 }
 
 // ensureTextIndex creates the GIN index of an @text index over its words
 // column (compiler plan 0026), replacing an index of the same name that is
 // not one.
-func ensureTextIndex(ctx context.Context, tx pgx.Tx, t *port.Table, ix *port.Index, iname string) error {
+func ensureTextIndex(ctx context.Context, tx pgx.Tx, t *port.Table, ix *port.Index, iname string, existing bool) error {
 	var def string
 	err := tx.QueryRow(ctx, `select pg_get_indexdef(c.oid) from pg_class c
 		join pg_namespace n on n.oid = c.relnamespace and n.nspname = current_schema()
@@ -518,13 +524,93 @@ func ensureTextIndex(ctx context.Context, tx pgx.Tx, t *port.Table, ix *port.Ind
 		return err
 	case strings.Contains(def, "USING gin") && strings.Contains(def, ix.Columns[0]):
 		return nil
-	default:
-		if _, err := tx.Exec(ctx, "drop index "+iname); err != nil {
+	}
+	return createIndex(ctx, tx, existing, def != "", iname, fmt.Sprintf("index %%s on %s using gin (%s)", tableName(t), textVector(ix.Columns[0])))
+}
+
+// laterKey carries the index builds EnsureSchema runs after its
+// transaction (*[]indexJob).
+type laterKey struct{}
+
+// indexJob is an index on a table that has rows, built without blocking
+// its writes after the migration's transaction (compiler plan 0046):
+// what is "unique index %s on t (…)" with the index's name.
+type indexJob struct {
+	name, what string
+	replace    bool // an index of the name exists in another form
+}
+
+// createIndex creates the index name ("[unique] index %s on …" in what):
+// on a new table, or outside EnsureSchema (PlanSchema times it), in the
+// transaction; on a table with rows, after it, concurrently.
+func createIndex(ctx context.Context, tx pgx.Tx, existing, replace bool, name, what string) error {
+	if later, ok := ctx.Value(laterKey{}).(*[]indexJob); ok && existing {
+		*later = append(*later, indexJob{name: name, what: what, replace: replace})
+		return nil
+	}
+	if replace {
+		if _, err := tx.Exec(ctx, "drop index "+name); err != nil {
 			return err
 		}
 	}
-	_, err = tx.Exec(ctx, fmt.Sprintf("create index %s on %s using gin (%s)", iname, tableName(t), textVector(ix.Columns[0])))
+	_, err := tx.Exec(ctx, "create "+fmt.Sprintf(what, name))
 	return err
+}
+
+// buildIndexes builds the indexes on tables with rows concurrently, which
+// takes no lock writes wait on: one process at a time (an advisory lock
+// of its own), a build an earlier attempt left invalid dropped first; an
+// index replaced in another form is built under a new name and swapped in
+// by a rename.
+func (s *Store) buildIndexes(ctx context.Context, jobs []indexJob) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, "select pg_advisory_lock($1)", int64(ddlLock+1)); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = conn.Exec(context.WithoutCancel(ctx), "select pg_advisory_unlock($1)", int64(ddlLock+1))
+	}()
+	for _, j := range jobs {
+		target := j.name
+		if j.replace {
+			target = j.name + "_next"
+		}
+		var valid *bool
+		err := conn.QueryRow(ctx, `select i.indisvalid from pg_class c
+			join pg_namespace n on n.oid = c.relnamespace and n.nspname = current_schema()
+			join pg_index i on i.indexrelid = c.oid where c.relname = $1`, target).Scan(&valid)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if valid != nil && !*valid {
+			if _, err := conn.Exec(ctx, "drop index concurrently "+target); err != nil {
+				return fmt.Errorf("postgres: index %s: %w", target, err)
+			}
+		}
+		create := "create " + fmt.Sprintf(strings.Replace(j.what, "index %s", "index concurrently if not exists %s", 1), target)
+		if _, err := conn.Exec(ctx, create); err != nil {
+			return fmt.Errorf("postgres: index %s: %w", j.name, err)
+		}
+		if j.replace {
+			if err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(ctx, "drop index if exists "+j.name); err != nil {
+					return err
+				}
+				_, err := tx.Exec(ctx, "alter index "+target+" rename to "+j.name)
+				return err
+			}); err != nil {
+				return fmt.Errorf("postgres: index %s: %w", j.name, err)
+			}
+		}
+	}
+	return nil
 }
 
 // PlanSchema is what EnsureSchema would do (port.SchemaPlanner, reasonrd

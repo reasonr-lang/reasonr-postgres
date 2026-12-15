@@ -81,3 +81,54 @@ func TestPlanSchema(t *testing.T) {
 		}
 	}
 }
+
+// TestIndexesOnRows: an index added to a table that has rows is built
+// concurrently after the migration's transaction (compiler plan 0046), so
+// writes do not wait for it; a build an earlier attempt left invalid is
+// dropped and built again, valid.
+func TestIndexesOnRows(t *testing.T) {
+	ctx := context.Background()
+	s := New(testPool(t, false), Options{})
+	bare := porttest.Layout()
+	for i := range bare.Tables {
+		bare.Tables[i].Indexes = nil
+	}
+	if err := s.EnsureSchema(ctx, bare, []port.Tenant{porttest.T1}, keep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(ctx, porttest.T1, write(order(1, 0, "A"), order(2, 0, "B"))); err != nil {
+		t.Fatal(err)
+	}
+	full := porttest.Layout()
+	full.Schema = []byte(`{"model":"shop","version":2}`)
+	var ti *port.Table
+	for i := range full.Tables {
+		if len(full.Tables[i].Indexes) > 0 && !full.Tables[i].Projection {
+			ti = &full.Tables[i]
+			break
+		}
+	}
+	if ti == nil {
+		t.Fatal("the layout has no indexed entity")
+	}
+	name := indexName(ti, &ti.Indexes[0])
+	// An interrupted concurrent build leaves its index invalid: one that
+	// fails on repeated values does too.
+	_, err := s.pool.Exec(ctx, "create unique index concurrently "+name+" on "+tableName(ti)+" ((1))")
+	if err == nil {
+		t.Fatal("the failing build succeeded")
+	}
+	if err := s.EnsureSchema(ctx, full, []port.Tenant{porttest.T1}, keep); err != nil {
+		t.Fatal(err)
+	}
+	for _, ix := range ti.Indexes {
+		var valid bool
+		if err := s.pool.QueryRow(ctx, `select i.indisvalid from pg_class c join pg_index i on i.indexrelid = c.oid where c.relname = $1`,
+			indexName(ti, &ix)).Scan(&valid); err != nil || !valid {
+			t.Fatalf("index %s: valid %v, %v", indexName(ti, &ix), valid, err)
+		}
+	}
+	if _, err := s.Commit(ctx, porttest.T1, write(order(3, 0, "C"))); err != nil {
+		t.Fatalf("a write after the build: %v", err)
+	}
+}
