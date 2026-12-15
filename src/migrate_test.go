@@ -43,7 +43,7 @@ func TestUniqueDuplicates(t *testing.T) {
 // TestPlanSchema: the plan of a schema change lists its statements, a
 // row's repeated statement once with its count, and changes nothing: the
 // tables it would create are not there after it; the change then made
-// lists nothing more to do.
+// lists nothing more to do, and blocks no write.
 func TestPlanSchema(t *testing.T) {
 	ctx := context.Background()
 	pool := testPool(t, false)
@@ -79,6 +79,11 @@ func TestPlanSchema(t *testing.T) {
 	for _, step := range again.Steps {
 		if strings.HasPrefix(strings.ToLower(step.Statement), "create table") {
 			t.Errorf("made already, planned again: %s", step.Statement)
+		}
+		// Nothing to change takes no lock writes wait on (compiler plan
+		// 0046): not the system tables', not a personal table's.
+		if len(step.Blocks) > 0 {
+			t.Errorf("a migration changing nothing blocks writes: %s %+v", step.Statement, step.Blocks)
 		}
 	}
 }
@@ -181,5 +186,67 @@ func TestFinishKeys(t *testing.T) {
 	}
 	if err := s.pool.QueryRow(ctx, "select count(*) from rt_pending_keys").Scan(&marked); err != nil || marked != 0 {
 		t.Fatalf("the mark after finish: %d %v", marked, err)
+	}
+}
+
+// TestPlanBlocks: the plan names the statements that make writes wait
+// until the migration commits — a key column added to a table with rows
+// takes its table's strongest lock, reads wait too — and lists apart what
+// runs after the transaction without a lock writes wait on: the indexes
+// built concurrently, the new key columns filled (compiler plan 0046).
+func TestPlanBlocks(t *testing.T) {
+	ctx := context.Background()
+	s := New(testPool(t, false), Options{})
+	full := porttest.Layout()
+	full.Schema = []byte(`{"model":"shop","version":2}`)
+	var ti *port.Table
+	for i := range full.Tables {
+		if len(full.Tables[i].Indexes) > 0 && len(full.Tables[i].Keys) > 0 && !full.Tables[i].Projection {
+			ti = &full.Tables[i]
+			break
+		}
+	}
+	if ti == nil {
+		t.Fatal("the layout has no indexed entity with key columns")
+	}
+	if err := s.EnsureSchema(ctx, porttest.Layout(), []port.Tenant{porttest.T1}, keep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(ctx, porttest.T1, write(order(1, 0, "A"), order(2, 0, "B"))); err != nil {
+		t.Fatal(err)
+	}
+	// The release before: the table without its indexes nor its last key.
+	for _, ix := range ti.Indexes {
+		if _, err := s.pool.Exec(ctx, "drop index "+indexName(ti, &ix)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.pool.Exec(ctx, "alter table "+tableName(ti)+" drop column "+ti.Keys[len(ti.Keys)-1].Name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(ctx, "analyze "+tableName(ti)); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := s.PlanSchema(ctx, full, []port.Tenant{porttest.T1}, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocked []port.TableLock
+	for _, st := range plan.Steps {
+		if len(st.Blocks) > 0 && !strings.Contains(st.Statement, "add column") {
+			t.Errorf("a statement blocking writes: %s %+v", st.Statement, st.Blocks)
+		}
+		blocked = append(blocked, st.Blocks...)
+	}
+	if len(blocked) != 1 || blocked[0].Table != tableName(ti) || !blocked[0].Reads {
+		t.Fatalf("blocked %+v, want %s with its reads", blocked, tableName(ti))
+	}
+	var concurrently, fill bool
+	for _, st := range plan.Later {
+		concurrently = concurrently || strings.Contains(st.Statement, "index concurrently")
+		fill = fill || strings.Contains(st.Statement, "the new key columns of "+tableName(ti))
+	}
+	if !concurrently || !fill {
+		t.Fatalf("after the transaction: %+v", plan.Later)
 	}
 }

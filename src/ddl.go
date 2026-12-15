@@ -171,9 +171,43 @@ create table if not exists rt_feature_log (  -- the rollout change log
 // instances starting at the same time change the schema in turn.
 const ddlLock = 0x7265_6173_6f6e_72 // "reasonr"
 
+// runtimeMark is the system tables' DDL as it was last run, kept as the
+// comment of rt_schema_versions: its "if not exists" statements take their
+// tables' strongest locks even when nothing is missing (rt_outbox's, which
+// every commit writes), so they run only when the DDL changed (compiler
+// plan 0046) — not at each process's start, not in each migration.
+var runtimeMark = func() string {
+	sum := sha256.Sum256([]byte(runtimeDDL))
+	return "reasonr runtime " + hex.EncodeToString(sum[:8])
+}()
+
+// execer is a pool or a transaction.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// ensureRuntime runs the system tables' DDL unless it ran already, and marks it.
+func ensureRuntime(ctx context.Context, q execer) error {
+	var mark *string
+	if err := q.QueryRow(ctx, "select obj_description(to_regclass('rt_schema_versions'), 'pg_class')").Scan(&mark); err != nil {
+		return err
+	}
+	if mark != nil && *mark == runtimeMark {
+		return nil
+	}
+	if _, err := q.Exec(ctx, runtimeDDL); err != nil {
+		return err
+	}
+	_, err := q.Exec(ctx, "comment on table rt_schema_versions is '"+runtimeMark+"'")
+	return err
+}
+
 // LastSchema returns the last written model schema (port.Schemas).
 func (s *Store) LastSchema(ctx context.Context, model string) ([]byte, error) {
-	if err := retried(ctx, func() error { _, err := s.pool.Exec(ctx, runtimeDDL); return err }); err != nil {
+	if err := retried(ctx, func() error {
+		return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error { return ensureRuntime(ctx, tx) })
+	}); err != nil {
 		return nil, fmt.Errorf("postgres: system tables: %w", err)
 	}
 	var data []byte
@@ -224,10 +258,13 @@ func (s *Store) changeSchema(ctx context.Context, l *port.Layout, tenants []port
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1), set_config('reasonr.tenant', '*', true)", int64(ddlLock)); err != nil {
+	// A lock the change waits for longer than lock_timeout fails it, and
+	// it is run again (retried): waiting longer, behind a long transaction,
+	// would queue every write to the table behind it (compiler plan 0046).
+	if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1), set_config('reasonr.tenant', '*', true), set_config('lock_timeout', '2s', true)", int64(ddlLock)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, runtimeDDL); err != nil {
+	if err := ensureRuntime(ctx, tx); err != nil {
 		return fmt.Errorf("postgres: system tables: %w", err)
 	}
 	tctx := s.withTx(ctx, tx)
@@ -295,7 +332,9 @@ create policy tenant_isolation on %[1]s
 	} else if have := cols["id"]; have != infoTypes[t.ID] {
 		return &SchemaError{Model: l.Model, Msg: fmt.Sprintf("%s has an id column of type %s, the model requires %s: a manual migration is needed", name, have, infoTypes[t.ID])}
 	}
-	if t.Personal && len(cols) > 0 {
+	if _, sealed := cols["sealed"]; t.Personal && len(cols) > 0 && (!sealed || cols["subjects"] == "") {
+		// Only when missing: the statement takes the table's strongest lock
+		// even when its columns exist.
 		if _, err := tx.Exec(ctx, fmt.Sprintf("alter table %[1]s add column if not exists sealed jsonb, add column if not exists subjects text[]", name)); err != nil {
 			return fmt.Errorf("postgres: personal data columns of %s: %w", name, err)
 		}
@@ -759,16 +798,47 @@ func (s *Store) PlanSchema(ctx context.Context, l *port.Layout, tenants []port.T
 	if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1), set_config('reasonr.tenant', '*', true)", int64(ddlLock)); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, runtimeDDL); err != nil {
+	plan := &port.SchemaPlan{Rewrite: map[string]int64{}}
+	// The tables before the change: a lock on one made by the change
+	// blocks no writer.
+	rows, err := tx.Query(ctx, "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = current_schema() and c.relkind in ('r', 'p')")
+	if err != nil {
+		return nil, err
+	}
+	before, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	rtx := recordingTx{Tx: tx, plan: plan, existed: map[string]bool{}, held: map[string]bool{}}
+	for _, t := range before {
+		rtx.existed[t] = true
+	}
+	// The system tables' DDL, when it changed, with its locks.
+	if err := ensureRuntime(ctx, rtx); err != nil {
 		return nil, fmt.Errorf("postgres: system tables: %w", err)
 	}
-	plan := &port.SchemaPlan{Rewrite: map[string]int64{}}
-	rtx := recordingTx{Tx: tx, plan: plan}
-	tctx := s.withTx(ctx, rtx)
+	// As EnsureSchema runs it: an index on a table with rows built after
+	// the transaction, new key columns filled after it.
+	var jobs []indexJob
+	tctx := context.WithValue(s.withTx(ctx, rtx), laterKey{}, &jobs)
 	for i := range l.Tables {
 		if err := s.ensureTable(tctx, rtx, l, &l.Tables[i], tenants, rewrite); err != nil {
 			return nil, err
 		}
+	}
+	for _, j := range jobs {
+		plan.Later = append(plan.Later, port.SchemaStep{Statement: "create " + strings.Replace(fmt.Sprintf(j.what, j.name), "index ", "index concurrently ", 1), Times: 1})
+	}
+	pending, err := tx.Query(ctx, "select tbl from rt_pending_keys where model = $1 order by tbl", l.Model)
+	if err != nil {
+		return nil, err
+	}
+	fills, err := pgx.CollectRows(pending, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range fills {
+		plan.Later = append(plan.Later, port.SchemaStep{Statement: "the new key columns of " + t + " filled a page at a time", Times: 1})
 	}
 	for _, name := range l.Rewrite {
 		for i := range l.Tables {
@@ -789,6 +859,9 @@ func (s *Store) PlanSchema(ctx context.Context, l *port.Layout, tenants []port.T
 type recordingTx struct {
 	pgx.Tx
 	plan *port.SchemaPlan
+	// existed are the tables before the change; held, those a step
+	// already locked.
+	existed, held map[string]bool
 }
 
 func (r recordingTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -802,5 +875,37 @@ func (r recordingTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.
 	} else {
 		r.plan.Steps = append(r.plan.Steps, port.SchemaStep{Statement: sql, Times: 1, Took: took})
 	}
+	if err == nil {
+		err = r.locks(ctx)
+	}
 	return tag, err
+}
+
+// locks adds to the last step the tables it locked against writes (compiler
+// plan 0046): PostgreSQL's own record of the transaction's locks, which
+// hold until the change commits.
+func (r recordingTx) locks(ctx context.Context) error {
+	rows, err := r.Tx.Query(ctx, `select c.relname, l.mode, greatest(c.reltuples, 0)::bigint from pg_locks l
+		join pg_class c on c.oid = l.relation
+		where l.pid = pg_backend_pid() and l.granted and c.relkind in ('r', 'p')
+		and l.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')
+		order by c.relname`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	step := &r.plan.Steps[len(r.plan.Steps)-1]
+	for rows.Next() {
+		var lk port.TableLock
+		if err := rows.Scan(&lk.Table, &lk.Mode, &lk.Rows); err != nil {
+			return err
+		}
+		if !r.existed[lk.Table] || r.held[lk.Table] {
+			continue
+		}
+		r.held[lk.Table] = true
+		lk.Reads = lk.Mode == "AccessExclusiveLock"
+		step.Blocks = append(step.Blocks, lk)
+	}
+	return rows.Err()
 }

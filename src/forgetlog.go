@@ -61,8 +61,7 @@ func (s *Store) runtimeTables(ctx context.Context) error {
 			if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1)", int64(ddlLock)); err != nil {
 				return err
 			}
-			_, err := tx.Exec(ctx, runtimeDDL)
-			return err
+			return ensureRuntime(ctx, tx)
 		})
 	})
 	if err != nil {
