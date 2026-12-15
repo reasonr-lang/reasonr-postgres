@@ -80,6 +80,11 @@ create table if not exists rt_schema_versions (
 );
 -- the personal data storage of rows is brought to this version (reseal.go)
 alter table rt_schema_versions add column if not exists resealed boolean not null default false;
+create table if not exists rt_pending_keys (  -- key columns added on tables with rows: reasonrd migrate --finish fills them again
+  model text not null,
+  tbl   text not null,
+  primary key (model, tbl)
+);
 create table if not exists rt_applied (
   tenant   text   primary key,
   position bigint not null
@@ -329,7 +334,15 @@ create policy tenant_isolation on %[1]s
 	if added && len(cols) > 0 && len(tenants) > 0 {
 		// The new key columns are filled before the indexes on them.
 		_, hasSealed := cols["sealed"]
-		if err := backfill(ctx, tx, t, hasSealed, tenants, rewrite); err != nil {
+		if _, _, err := backfill(ctx, tx, t, hasSealed, tenants, rewrite, nil); err != nil {
+			return err
+		}
+	}
+	if added && len(cols) > 0 {
+		// The previous release, running until the rollout ends, writes rows
+		// without the new columns: reasonrd migrate --finish fills them again
+		// (compiler plan 0046).
+		if _, err := tx.Exec(ctx, "insert into rt_pending_keys (model, tbl) values ($1, $2) on conflict do nothing", l.Model, name); err != nil {
 			return err
 		}
 	}
@@ -356,15 +369,24 @@ func readTable(t *port.Table, hasSealed bool) *port.Table {
 // backfill fills the new key columns of the tenants' rows: rewrite reads
 // the values from the state by the current schema (fields with previous
 // names by was), blind ones from the decrypted values.
-func backfill(ctx context.Context, tx pgx.Tx, t *port.Table, hasSealed bool, tenants []port.Tenant, rewrite port.Rewriter) error {
+func backfill(ctx context.Context, tx pgx.Tx, t *port.Table, hasSealed bool, tenants []port.Tenant, rewrite port.Rewriter, page *backfillPage) (int, bool, error) {
 	names := make([]string, len(tenants))
 	for i, tn := range tenants {
 		names[i] = string(tn)
 	}
 	rt := readTable(t, hasSealed)
-	rows, err := tx.Query(ctx, "select tenant, "+columns(rt)+keyColumns(t)+" from "+tableName(t)+" where tenant = any($1::text[])", names)
+	query := "select tenant, " + columns(rt) + keyColumns(t) + " from " + tableName(t) + " where tenant = any($1::text[])"
+	args := []any{names}
+	if page != nil {
+		if page.started {
+			query += " and (tenant, id) > ($2, $3)"
+			args = append(args, page.tenant, page.id)
+		}
+		query += fmt.Sprintf(" order by tenant, id limit %d", page.size)
+	}
+	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	type found struct {
 		tenant string
@@ -385,7 +407,7 @@ func backfill(ctx context.Context, tx pgx.Tx, t *port.Table, hasSealed bool, ten
 		}
 		if err := rows.Scan(dest...); err != nil {
 			rows.Close()
-			return err
+			return 0, false, err
 		}
 		f.row.Version, f.row.Subjects = uint64(version), subjectRefs(subjects)
 		for i, k := range t.Keys {
@@ -394,12 +416,15 @@ func backfill(ctx context.Context, tx pgx.Tx, t *port.Table, hasSealed bool, ten
 		all = append(all, f)
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return 0, false, err
+	}
+	if page != nil && len(all) > 0 {
+		page.started, page.tenant, page.id = true, all[len(all)-1].tenant, all[len(all)-1].row.ID
 	}
 	for _, f := range all {
 		out, changed, err := rewrite(ctx, port.Tenant(f.tenant), rt, f.row)
 		if err != nil {
-			return err
+			return 0, false, err
 		}
 		if !changed {
 			continue
@@ -411,10 +436,72 @@ func backfill(ctx context.Context, tx pgx.Tx, t *port.Table, hasSealed bool, ten
 			set = append(set, fmt.Sprintf("%s = $%d", k.Name, len(args)))
 		}
 		if _, err := tx.Exec(ctx, "update "+tableName(t)+" set "+strings.Join(set, ", ")+" where tenant = $1 and id = $2", args...); err != nil {
-			return fmt.Errorf("postgres: filling the keys of %s: %w", tableName(t), err)
+			return 0, false, fmt.Errorf("postgres: filling the keys of %s: %w", tableName(t), err)
 		}
 	}
-	return nil
+	return len(all), page != nil && len(all) == page.size, nil
+}
+
+// backfillPage is a page of backfill by (tenant, id): the last row read.
+type backfillPage struct {
+	size    int
+	started bool
+	tenant  string
+	id      any
+}
+
+// FinishKeys fills again the key columns a migration added on tables with
+// rows (port.KeyFinisher, reasonrd migrate --finish): the previous
+// release, running until the rollout ended, wrote rows without them. It
+// goes a page at a time, each in its own short transaction, then clears
+// the table's mark; it returns the rows rewritten.
+func (s *Store) FinishKeys(ctx context.Context, l *port.Layout, tenants []port.Tenant, rewrite port.Rewriter) (int64, error) {
+	if err := s.runtimeTables(ctx); err != nil {
+		return 0, err
+	}
+	rows, err := s.pool.Query(ctx, "select tbl from rt_pending_keys where model = $1", l.Model)
+	if err != nil {
+		return 0, err
+	}
+	pending, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, name := range pending {
+		var t *port.Table
+		for i := range l.Tables {
+			if tableName(&l.Tables[i]) == name {
+				t = &l.Tables[i]
+			}
+		}
+		if t != nil && len(tenants) > 0 {
+			var hasSealed bool
+			if err := s.pool.QueryRow(ctx, `select exists (select 1 from information_schema.columns
+				where table_schema = current_schema() and table_name = $1 and column_name = 'sealed')`, name).Scan(&hasSealed); err != nil {
+				return total, err
+			}
+			page := &backfillPage{size: 1000}
+			for more := true; more; {
+				err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+					if _, err := tx.Exec(ctx, "select set_config('reasonr.tenant', '*', true)"); err != nil {
+						return err
+					}
+					n, next, err := backfill(s.withTx(ctx, tx), tx, t, hasSealed, tenants, rewrite, page)
+					total += int64(n)
+					more = next
+					return err
+				})
+				if err != nil {
+					return total, fmt.Errorf("postgres: finishing the keys of %s: %w", name, err)
+				}
+			}
+		}
+		if _, err := s.pool.Exec(ctx, "delete from rt_pending_keys where model = $1 and tbl = $2", l.Model, name); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }
 
 func ensureIndex(ctx context.Context, tx pgx.Tx, model string, t *port.Table, ix *port.Index, plan port.Plan, existing bool) error {

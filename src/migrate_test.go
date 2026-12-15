@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -130,5 +131,55 @@ func TestIndexesOnRows(t *testing.T) {
 	}
 	if _, err := s.Commit(ctx, porttest.T1, write(order(3, 0, "C"))); err != nil {
 		t.Fatalf("a write after the build: %v", err)
+	}
+}
+
+// TestFinishKeys: a key column a migration adds on a table with rows is
+// marked; rows the previous release writes during the rollout miss it,
+// and reasonrd migrate --finish fills it again for every row, a page at a
+// time, then clears the mark (compiler plan 0046).
+func TestFinishKeys(t *testing.T) {
+	ctx := context.Background()
+	s := New(testPool(t, false), Options{})
+	l := porttest.Layout()
+	if err := s.EnsureSchema(ctx, l, []port.Tenant{porttest.T1}, keep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(ctx, porttest.T1, write(order(1, 0, "A"), order(2, 0, "B"))); err != nil {
+		t.Fatal(err)
+	}
+	orders := tableName(porttest.Orders)
+	col := porttest.Orders.Keys[6].Name
+	// The previous version had no such key: the column is dropped and the
+	// next version adds it again.
+	if _, err := s.pool.Exec(ctx, "alter table "+orders+" drop column "+col+" cascade"); err != nil {
+		t.Fatal(err)
+	}
+	fill := func(_ context.Context, _ port.Tenant, _ *port.Table, r port.Row) (port.Row, bool, error) {
+		r.Keys[6] = []byte(fmt.Sprintf("K%d", r.ID.([16]byte)[0]))
+		return r, true, nil
+	}
+	l.Schema = []byte(`{"model":"shop","version":2}`)
+	if err := s.EnsureSchema(ctx, l, []port.Tenant{porttest.T1}, fill); err != nil {
+		t.Fatal(err)
+	}
+	var marked int
+	if err := s.pool.QueryRow(ctx, "select count(*) from rt_pending_keys where tbl = $1", orders).Scan(&marked); err != nil || marked != 1 {
+		t.Fatalf("the table is marked: %d %v", marked, err)
+	}
+	// The previous release, still running, writes a row without the key.
+	if _, err := s.pool.Exec(ctx, "update "+orders+" set "+col+" = null where id = $1", [16]byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.FinishKeys(ctx, l, []port.Tenant{porttest.T1}, fill)
+	if err != nil || n != 2 {
+		t.Fatalf("finish: %d rows, %v", n, err)
+	}
+	var key []byte
+	if err := s.pool.QueryRow(ctx, "select "+col+" from "+orders+" where id = $1", [16]byte{2}).Scan(&key); err != nil || string(key) != "K2" {
+		t.Fatalf("the key after finish: %q %v", key, err)
+	}
+	if err := s.pool.QueryRow(ctx, "select count(*) from rt_pending_keys").Scan(&marked); err != nil || marked != 0 {
+		t.Fatalf("the mark after finish: %d %v", marked, err)
 	}
 }
