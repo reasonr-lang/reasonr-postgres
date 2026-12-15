@@ -56,12 +56,14 @@ func (s *Store) runtimeTables(ctx context.Context) error {
 	if s.ddlDone {
 		return nil
 	}
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1)", int64(ddlLock)); err != nil {
+	err := retried(ctx, func() error {
+		return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1)", int64(ddlLock)); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, runtimeDDL)
 			return err
-		}
-		_, err := tx.Exec(ctx, runtimeDDL)
-		return err
+		})
 	})
 	if err != nil {
 		return fmt.Errorf("postgres: system tables: %w", err)

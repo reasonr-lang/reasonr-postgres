@@ -168,7 +168,7 @@ const ddlLock = 0x7265_6173_6f6e_72 // "reasonr"
 
 // LastSchema returns the last written model schema (port.Schemas).
 func (s *Store) LastSchema(ctx context.Context, model string) ([]byte, error) {
-	if _, err := s.pool.Exec(ctx, runtimeDDL); err != nil {
+	if err := retried(ctx, func() error { _, err := s.pool.Exec(ctx, runtimeDDL); return err }); err != nil {
 		return nil, fmt.Errorf("postgres: system tables: %w", err)
 	}
 	var data []byte
@@ -194,6 +194,14 @@ func (e *SchemaError) Error() string { return "postgres: model " + e.Model + ": 
 // idempotent and runs in one transaction under an advisory lock; then the
 // rows of l.Rewrite are brought to the model (reseal.go).
 func (s *Store) EnsureSchema(ctx context.Context, l *port.Layout, tenants []port.Tenant, rewrite port.Rewriter) error {
+	if err := retried(ctx, func() error { return s.changeSchema(ctx, l, tenants, rewrite) }); err != nil {
+		return err
+	}
+	return s.resealModel(ctx, l, tenants, rewrite)
+}
+
+// changeSchema is EnsureSchema's transaction.
+func (s *Store) changeSchema(ctx context.Context, l *port.Layout, tenants []port.Tenant, rewrite port.Rewriter) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -222,10 +230,7 @@ func (s *Store) EnsureSchema(ctx context.Context, l *port.Layout, tenants []port
 	} else if err != nil {
 		return err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
-	return s.resealModel(ctx, l, tenants, rewrite)
+	return tx.Commit(ctx)
 }
 
 // columnTypes returns the existing columns of a table and their types.
