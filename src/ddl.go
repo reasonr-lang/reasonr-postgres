@@ -206,6 +206,11 @@ func (s *Store) EnsureSchema(ctx context.Context, l *port.Layout, tenants []port
 	}); err != nil {
 		return err
 	}
+	// The new key columns of tables with rows are filled a page at a time
+	// after the transaction, before the indexes on them are built.
+	if _, err := s.fillKeys(ctx, l, tenants, rewrite, false); err != nil {
+		return err
+	}
 	if err := s.buildIndexes(ctx, jobs); err != nil {
 		return err
 	}
@@ -331,8 +336,10 @@ create policy tenant_isolation on %[1]s
 				name, k.Name, have, infoTypes[k.Kind])}
 		}
 	}
-	if added && len(cols) > 0 && len(tenants) > 0 {
-		// The new key columns are filled before the indexes on them.
+	_, deferred := ctx.Value(laterKey{}).(*[]indexJob)
+	if added && len(cols) > 0 && len(tenants) > 0 && !deferred {
+		// The new key columns are filled before the indexes on them; in
+		// EnsureSchema a page at a time after the transaction (fillKeys).
 		_, hasSealed := cols["sealed"]
 		if _, _, err := backfill(ctx, tx, t, hasSealed, tenants, rewrite, nil); err != nil {
 			return err
@@ -456,6 +463,13 @@ type backfillPage struct {
 // goes a page at a time, each in its own short transaction, then clears
 // the table's mark; it returns the rows rewritten.
 func (s *Store) FinishKeys(ctx context.Context, l *port.Layout, tenants []port.Tenant, rewrite port.Rewriter) (int64, error) {
+	return s.fillKeys(ctx, l, tenants, rewrite, true)
+}
+
+// fillKeys fills the marked key columns of the model's tables a page at a
+// time, each page in its own short transaction; clear removes the marks
+// (after the rollout), otherwise they stay for reasonrd migrate --finish.
+func (s *Store) fillKeys(ctx context.Context, l *port.Layout, tenants []port.Tenant, rewrite port.Rewriter, clear bool) (int64, error) {
 	if err := s.runtimeTables(ctx); err != nil {
 		return 0, err
 	}
@@ -496,6 +510,9 @@ func (s *Store) FinishKeys(ctx context.Context, l *port.Layout, tenants []port.T
 					return total, fmt.Errorf("postgres: finishing the keys of %s: %w", name, err)
 				}
 			}
+		}
+		if !clear {
+			continue
 		}
 		if _, err := s.pool.Exec(ctx, "delete from rt_pending_keys where model = $1 and tbl = $2", l.Model, name); err != nil {
 			return total, err
@@ -570,11 +587,31 @@ func ensureIndex(ctx context.Context, tx pgx.Tx, model string, t *port.Table, ix
 		notNull = append(notNull, c+" is not null")
 	}
 	group := "tenant, " + strings.Join(ix.Columns, ", ")
-	// Without the prepared statement cache: a key column may have changed
-	// its type (blind ↔ plain), while the same query text is already prepared.
-	rows, err := tx.Query(ctx, fmt.Sprintf("select %s, count(*) from %s where %s group by %s having count(*) > 1 limit 10",
-		"tenant::text || ': ' || concat_ws(', ', "+strings.Join(ix.Columns, "::text, ")+"::text)", tableName(t), strings.Join(notNull, " and "), group),
-		pgx.QueryExecModeSimpleProtocol)
+	dupSQL := fmt.Sprintf("select %s, count(*) from %s where %s group by %s having count(*) > 1 limit 10",
+		"tenant::text || ': ' || concat_ws(', ', "+strings.Join(ix.Columns, "::text, ")+"::text)", tableName(t), strings.Join(notNull, " and "), group)
+	dupErr := fmt.Sprintf("the unique index %s.%s cannot be created: repeated values %%s", t.Type, ix.Name)
+	if err := checkDups(ctx, tx, model, dupSQL, dupErr); err != nil {
+		return err
+	}
+	if later, ok := ctx.Value(laterKey{}).(*[]indexJob); ok && existing {
+		// A key column filled after the transaction is checked again
+		// before the build.
+		*later = append(*later, indexJob{name: iname, what: fmt.Sprintf("unique index %%s on %s (%s)", tableName(t), strings.Join(cols, ", ")),
+			replace: replace, model: model, dups: dupSQL, dupErr: dupErr})
+		return nil
+	}
+	return createIndex(ctx, tx, existing, replace, iname, fmt.Sprintf("unique index %%s on %s (%s)", tableName(t), strings.Join(cols, ", ")))
+}
+
+// checkDups runs the duplicate check of a unique index: a SchemaError lists
+// the repeated values (dupErr has a %s for them) so that a manual
+// migration fixes them. Without the prepared statement cache: a key column
+// may have changed its type (blind ↔ plain), while the same query text is
+// already prepared.
+func checkDups(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, model, dupSQL, dupErr string) error {
+	rows, err := q.Query(ctx, dupSQL, pgx.QueryExecModeSimpleProtocol)
 	if err != nil {
 		return err
 	}
@@ -591,10 +628,9 @@ func ensureIndex(ctx context.Context, tx pgx.Tx, model string, t *port.Table, ix
 		return err
 	}
 	if len(dups) > 0 {
-		return &SchemaError{Model: model, Msg: fmt.Sprintf("the unique index %s.%s cannot be created: repeated values %s",
-			t.Type, ix.Name, strings.Join(dups, "; "))}
+		return &SchemaError{Model: model, Msg: fmt.Sprintf(dupErr, strings.Join(dups, "; "))}
 	}
-	return createIndex(ctx, tx, existing, replace, iname, fmt.Sprintf("unique index %%s on %s (%s)", tableName(t), strings.Join(cols, ", ")))
+	return nil
 }
 
 // ensureTextIndex creates the GIN index of an @text index over its words
@@ -625,6 +661,10 @@ type laterKey struct{}
 type indexJob struct {
 	name, what string
 	replace    bool // an index of the name exists in another form
+	// model, dups and dupErr: a unique index's duplicate check, run again
+	// before the build (its key column may have been filled after the
+	// transaction).
+	model, dups, dupErr string
 }
 
 // createIndex creates the index name ("[unique] index %s on …" in what):
@@ -679,6 +719,11 @@ func (s *Store) buildIndexes(ctx context.Context, jobs []indexJob) error {
 		if valid != nil && !*valid {
 			if _, err := conn.Exec(ctx, "drop index concurrently "+target); err != nil {
 				return fmt.Errorf("postgres: index %s: %w", target, err)
+			}
+		}
+		if j.dups != "" {
+			if err := checkDups(ctx, conn, j.model, j.dups, j.dupErr); err != nil {
+				return err
 			}
 		}
 		create := "create " + fmt.Sprintf(strings.Replace(j.what, "index %s", "index concurrently if not exists %s", 1), target)
