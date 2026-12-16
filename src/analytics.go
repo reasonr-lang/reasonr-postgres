@@ -1,0 +1,561 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/tycheg/reasonr-engine/port"
+)
+
+// The analytics rows (compiler plan 0047, D15): a schema per tenant —
+// an_<tenant> — so no table holds two tenants' rows and a tenant's BI user
+// can be given its schema alone; a table per entity type, a row per event:
+// _pos and _seq (its key: a repeated batch adds nothing), _event, _id,
+// _at, then a column per field of its events. _applied keeps the position
+// the rows were written up to. A BRIN index on _at keeps a range of time
+// cheap to read; the rows only ever grow.
+
+var _ port.AnalyticsStore = (*Store)(nil)
+
+// analyticsSchema is a tenant's schema: an_ and the tenant's name, its
+// letters and digits kept and the rest as _xx.
+func analyticsSchema(t port.Tenant) string {
+	var b strings.Builder
+	b.WriteString("an_")
+	for _, r := range string(t) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + 'a' - 'A')
+		default:
+			fmt.Fprintf(&b, "_%x", r)
+		}
+	}
+	return b.String()
+}
+
+func anTable(t port.Tenant, typ string) string {
+	return pgx.Identifier{analyticsSchema(t), typ}.Sanitize()
+}
+
+// columnType is a column's SQL type.
+func columnType(c port.AnalyticsColumn) string {
+	t := kindType(c.Kind)
+	if c.List {
+		return t + "[]"
+	}
+	return t
+}
+
+func kindType(k port.AnalyticsKind) string {
+	switch k {
+	case port.AInt, port.ADuration, port.ATime:
+		return "bigint"
+	case port.AFloat:
+		return "double precision"
+	case port.ADecimal:
+		return "numeric(38,18)"
+	case port.ABool:
+		return "boolean"
+	case port.AUUID:
+		return "uuid"
+	case port.ADate:
+		return "date"
+	case port.ATimestamp:
+		return "timestamptz"
+	}
+	return "text"
+}
+
+// EnsureAnalytics creates the tenants' schemas, tables and missing columns.
+// A new column is nullable without a default: adding it rewrites nothing
+// and takes the table's lock for a moment (compiler plan 0046).
+func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, tenants []port.Tenant) error {
+	for _, tenant := range tenants {
+		sch := pgx.Identifier{analyticsSchema(tenant)}.Sanitize()
+		stmts := []string{
+			"create schema if not exists " + sch,
+			"create table if not exists " + sch + "._applied (one boolean primary key default true check (one), pos bigint not null)",
+		}
+		for _, t := range l.Tables {
+			name := anTable(tenant, t.Type)
+			stmts = append(stmts, "create table if not exists "+name+` (_pos bigint not null, _seq integer not null, _event text not null, _id `+
+				kindType(t.ID)+` not null, _at timestamptz not null, primary key (_pos, _seq))`)
+			for _, c := range t.Columns {
+				stmts = append(stmts, "alter table "+name+" add column if not exists "+pgx.Identifier{c.Name}.Sanitize()+" "+columnType(c))
+			}
+			stmts = append(stmts,
+				"create index if not exists "+pgx.Identifier{anIndexName(t.Type, "at")}.Sanitize()+" on "+name+" using brin (_at)",
+				"create index if not exists "+pgx.Identifier{anIndexName(t.Type, "event")}.Sanitize()+" on "+name+" (_event, _at)")
+		}
+		for _, q := range stmts {
+			if _, err := s.pool.Exec(ctx, q); err != nil {
+				return fmt.Errorf("analytics: %s: %w", q, err)
+			}
+		}
+	}
+	return nil
+}
+
+// anIndexName is an analytics index's name: PostgreSQL keeps 63 bytes of it.
+func anIndexName(typ, what string) string {
+	n := strings.ToLower(strings.ReplaceAll(typ, ".", "_")) + "_" + what
+	if len(n) > 60 {
+		n = n[:60]
+	}
+	return n
+}
+
+// AppendAnalytics writes a batch's rows and the tenants' positions in one
+// transaction; a row already written is skipped.
+func (s *Store) AppendAnalytics(ctx context.Context, b *port.AnalyticsBatch) error {
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		batch := &pgx.Batch{}
+		for _, rows := range b.Rows {
+			queueRows(batch, rows)
+		}
+		for tenant, pos := range b.Applied {
+			batch.Queue("insert into "+pgx.Identifier{analyticsSchema(tenant), "_applied"}.Sanitize()+
+				" (pos) values ($1) on conflict (one) do update set pos = greatest(excluded.pos, "+pgx.Identifier{analyticsSchema(tenant), "_applied"}.Sanitize()+".pos)", int64(pos))
+		}
+		return tx.SendBatch(ctx, batch).Close()
+	})
+}
+
+// queueRows inserts rows of one table, a statement per row.
+func queueRows(batch *pgx.Batch, rows port.AnalyticsRows) {
+	cols := []string{"_pos", "_seq", "_event", "_id", "_at"}
+	for _, c := range rows.Table.Columns {
+		cols = append(cols, pgx.Identifier{c.Name}.Sanitize())
+	}
+	ph := make([]string, len(cols))
+	for i := range ph {
+		ph[i] = "$" + strconv.Itoa(i+1)
+	}
+	q := "insert into " + anTable(rows.Tenant, rows.Table.Type) + " (" + strings.Join(cols, ", ") + ") values (" + strings.Join(ph, ", ") +
+		") on conflict do nothing"
+	for _, r := range rows.Rows {
+		args := []any{int64(r.Position), r.Seq, r.Event, sqlValue(rows.Table.ID, false, r.ID), r.At}
+		for i, c := range rows.Table.Columns {
+			var v port.Scalar
+			if i < len(r.Values) {
+				v = r.Values[i]
+			}
+			args = append(args, sqlValue(c.Kind, c.List, v))
+		}
+		batch.Queue(q, args...)
+	}
+}
+
+// sqlValue is a scalar as pgx encodes it into its column.
+func sqlValue(k port.AnalyticsKind, list bool, v port.Scalar) any {
+	if v == nil {
+		return nil
+	}
+	if list {
+		items, _ := v.([]port.Scalar)
+		out := make([]any, len(items))
+		for i, x := range items {
+			out[i] = sqlValue(k, false, x)
+		}
+		return out
+	}
+	switch k {
+	case port.ADecimal:
+		if s, ok := v.(string); ok {
+			var n pgtype.Numeric
+			if err := n.Scan(s); err == nil {
+				return n
+			}
+		}
+	case port.AUUID:
+		if u, ok := v.([16]byte); ok {
+			return pgtype.UUID{Bytes: u, Valid: true}
+		}
+	case port.ADate:
+		if t, ok := v.(time.Time); ok {
+			return pgtype.Date{Time: t, Valid: true}
+		}
+	}
+	return v
+}
+
+// AnalyticsApplied is the position a tenant's rows were written up to.
+func (s *Store) AnalyticsApplied(ctx context.Context, tenant port.Tenant) (port.Position, error) {
+	var pos int64
+	err := s.pool.QueryRow(ctx, "select pos from "+pgx.Identifier{analyticsSchema(tenant), "_applied"}.Sanitize()).Scan(&pos)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return port.Position(pos), err
+}
+
+// ReplaceAnalytics drops a tenant's rows of the layout's types and writes
+// the rows anew in one transaction.
+func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *port.AnalyticsLayout, rows []port.AnalyticsRows, upto port.Position) error {
+	if err := s.EnsureAnalytics(ctx, l, []port.Tenant{tenant}); err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		for _, t := range l.Tables {
+			if _, err := tx.Exec(ctx, "truncate "+anTable(tenant, t.Type)); err != nil {
+				return err
+			}
+		}
+		batch := &pgx.Batch{}
+		for _, r := range rows {
+			queueRows(batch, r)
+		}
+		app := pgx.Identifier{analyticsSchema(tenant), "_applied"}.Sanitize()
+		batch.Queue("insert into "+app+" (pos) values ($1) on conflict (one) do update set pos = excluded.pos", int64(upto))
+		return tx.SendBatch(ctx, batch).Close()
+	})
+}
+
+// Aggregate runs an aggregate search: the groups computed by PostgreSQL,
+// sorted by the sort keys, then the keys, and paged by offset.
+func (s *Store) Aggregate(ctx context.Context, tenant port.Tenant, q *port.AggQuery) (*port.AggResult, error) {
+	b := &aggSQL{q: q}
+	sql, err := b.build(tenant)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.Query(ctx, sql, b.args...)
+	if err != nil {
+		return nil, fmt.Errorf("analytics: %w", err)
+	}
+	defer rows.Close()
+	kinds := append([]port.AnalyticsKind(nil), q.KeyKinds...)
+	for _, f := range q.Aggs {
+		kinds = append(kinds, aggKind(f))
+	}
+	res := &port.AggResult{}
+	for rows.Next() {
+		vals, err := rows.Values()
+		if err != nil {
+			return nil, err
+		}
+		g := make([]port.Scalar, len(kinds))
+		for i := range kinds {
+			if g[i], err = scalarOf(kinds[i], vals[i]); err != nil {
+				return nil, fmt.Errorf("analytics: value %d: %w", i, err)
+			}
+		}
+		res.Groups = append(res.Groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if q.Page && len(res.Groups) > q.Size {
+		res.Groups = res.Groups[:q.Size]
+		res.Next = "o:" + strconv.Itoa(b.offset+q.Size)
+	}
+	return res, nil
+}
+
+// aggKind is the kind of an aggregate's values.
+func aggKind(f port.AggFn) port.AnalyticsKind {
+	switch f.Func {
+	case port.AggCount, port.AggCountDistinct:
+		return port.AInt
+	case port.AggAvg:
+		if f.Kind == port.ADecimal || f.Kind == port.ADuration {
+			return f.Kind
+		}
+		return port.AFloat
+	}
+	return f.Kind
+}
+
+// scalarOf is a value pgx read as a scalar of its kind.
+func scalarOf(k port.AnalyticsKind, v any) (port.Scalar, error) {
+	if v == nil {
+		return nil, nil
+	}
+	switch k {
+	case port.AInt, port.ADuration, port.ATime:
+		switch n := v.(type) {
+		case int64:
+			return n, nil
+		case int32:
+			return int64(n), nil
+		case float64:
+			return int64(n), nil
+		case pgtype.Numeric:
+			i, err := n.Int64Value()
+			return i.Int64, err
+		}
+	case port.AFloat:
+		switch n := v.(type) {
+		case float64:
+			return n, nil
+		case pgtype.Numeric:
+			f, err := n.Float64Value()
+			return f.Float64, err
+		}
+	case port.ADecimal:
+		switch n := v.(type) {
+		case pgtype.Numeric:
+			return numericText(n), nil
+		case int64:
+			return strconv.FormatInt(n, 10), nil
+		}
+	case port.AString, port.AEnum:
+		if s, ok := v.(string); ok {
+			return s, nil
+		}
+	case port.ABool:
+		if b, ok := v.(bool); ok {
+			return b, nil
+		}
+	case port.AUUID:
+		if u, ok := v.([16]byte); ok {
+			return u, nil
+		}
+	case port.ADate, port.ATimestamp:
+		if t, ok := v.(time.Time); ok {
+			return t.UTC(), nil
+		}
+	}
+	return nil, fmt.Errorf("a %T for kind %d", v, k)
+}
+
+// numericText is a numeric's digits.
+func numericText(n pgtype.Numeric) string {
+	if !n.Valid || n.Int == nil {
+		return "0"
+	}
+	r := new(big.Rat).SetInt(n.Int)
+	if n.Exp > 0 {
+		r.Mul(r, new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(n.Exp)), nil)))
+	} else if n.Exp < 0 {
+		r.Quo(r, new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(-n.Exp)), nil)))
+	}
+	return r.FloatString(18)
+}
+
+// aggSQL builds an aggregate search's statement and its arguments.
+type aggSQL struct {
+	q      *port.AggQuery
+	args   []any
+	offset int
+}
+
+func (b *aggSQL) arg(v any) string {
+	b.args = append(b.args, v)
+	return "$" + strconv.Itoa(len(b.args))
+}
+
+func (b *aggSQL) build(tenant port.Tenant) (string, error) {
+	q := b.q
+	var sel, group []string
+	for i, k := range q.Keys {
+		x, err := b.expr(k)
+		if err != nil {
+			return "", err
+		}
+		sel = append(sel, x+" as k"+strconv.Itoa(i))
+		group = append(group, strconv.Itoa(i+1))
+	}
+	for i, f := range q.Aggs {
+		x, err := b.agg(f)
+		if err != nil {
+			return "", err
+		}
+		sel = append(sel, x+" as a"+strconv.Itoa(i))
+	}
+	if len(sel) == 0 {
+		sel = append(sel, "1")
+	}
+	var where []string
+	if q.Event != "" {
+		where = append(where, "_event = "+b.arg(q.Event))
+	}
+	if q.Where != nil {
+		x, err := b.expr(q.Where)
+		if err != nil {
+			return "", err
+		}
+		where = append(where, "coalesce("+x+", false)")
+	}
+	sql := "select " + strings.Join(sel, ", ") + " from " + anTable(tenant, q.Table.Type)
+	if len(where) > 0 {
+		sql += " where " + strings.Join(where, " and ")
+	}
+	if !q.Totals && len(group) > 0 {
+		sql += " group by " + strings.Join(group, ", ")
+	}
+	if q.Totals {
+		return sql, nil
+	}
+	// The groups' condition and order read the keys and the aggregates by
+	// their names: over the grouped rows.
+	sql = "select * from (" + sql + ") g"
+	if q.Having != nil {
+		x, err := b.expr(q.Having)
+		if err != nil {
+			return "", err
+		}
+		sql += " where coalesce(" + x + ", false)"
+	}
+	var order []string
+	for _, k := range q.Sort {
+		col := "k" + strconv.Itoa(k.Index)
+		if k.Agg {
+			col = "a" + strconv.Itoa(k.Index)
+		}
+		if k.Desc {
+			order = append(order, col+" desc nulls first")
+		} else {
+			order = append(order, col+" asc nulls last")
+		}
+	}
+	for i := range q.Keys {
+		order = append(order, "k"+strconv.Itoa(i)+" asc nulls last")
+	}
+	if len(order) > 0 {
+		sql += " order by " + strings.Join(order, ", ")
+	}
+	switch {
+	case q.Page:
+		if q.Cursor != "" {
+			n, err := strconv.Atoi(strings.TrimPrefix(q.Cursor, "o:"))
+			if err != nil || n < 0 {
+				return "", errors.New("analytics: an invalid cursor")
+			}
+			b.offset = n
+		}
+		sql += " limit " + strconv.Itoa(q.Size+1) + " offset " + strconv.Itoa(b.offset)
+	case q.Limit > 0:
+		sql += " limit " + strconv.Itoa(q.Limit)
+	default:
+		sql += " limit 101" // more than 100 groups is the engine's error
+	}
+	return sql, nil
+}
+
+// agg is an aggregate's SQL.
+func (b *aggSQL) agg(f port.AggFn) (string, error) {
+	filter := ""
+	if f.If != nil {
+		x, err := b.expr(f.If)
+		if err != nil {
+			return "", err
+		}
+		filter = " filter (where coalesce(" + x + ", false))"
+	}
+	if f.Func == port.AggCount {
+		return "count(*)" + filter, nil
+	}
+	x, err := b.expr(f.Arg)
+	if err != nil {
+		return "", err
+	}
+	switch f.Func {
+	case port.AggSum:
+		s := "sum(" + x + ")" + filter
+		switch f.Kind {
+		case port.AInt, port.ADuration:
+			return "coalesce(" + s + ", 0)::bigint", nil
+		case port.AFloat:
+			return "coalesce(" + s + ", 0)::double precision", nil
+		}
+		return "coalesce(" + s + ", 0)", nil
+	case port.AggAvg:
+		s := "avg(" + x + ")" + filter
+		switch f.Kind {
+		case port.ADecimal:
+			return "round(" + s + ", 18)", nil
+		case port.ADuration:
+			return "trunc(" + s + ")::bigint", nil
+		}
+		return s + "::double precision", nil
+	case port.AggMin:
+		return "min(" + x + ")" + filter, nil
+	case port.AggMax:
+		return "max(" + x + ")" + filter, nil
+	case port.AggCountDistinct:
+		return "count(distinct " + x + ")" + filter, nil
+	case port.AggQuantile:
+		return "percentile_disc(" + strconv.FormatFloat(f.Q, 'g', -1, 64) + ") within group (order by " + x + ")" + filter, nil
+	}
+	return "", fmt.Errorf("analytics: aggregate %d", f.Func)
+}
+
+var aggBinary = map[port.AggOp]string{
+	port.AggAdd: "+", port.AggSub: "-", port.AggMul: "*", port.AggEq: "=", port.AggNe: "<>",
+	port.AggLt: "<", port.AggLe: "<=", port.AggGt: ">", port.AggGe: ">=", port.AggAnd: "and", port.AggOr: "or",
+}
+
+// expr is an expression's SQL.
+func (b *aggSQL) expr(e *port.AggExpr) (string, error) {
+	switch e.Op {
+	case port.AggColumn:
+		switch e.Column {
+		case "id":
+			return "_id", nil
+		case "event":
+			return "_event", nil
+		case "committedAt":
+			return "_at", nil
+		}
+		if b.q.Table.Column(e.Column) == nil {
+			return "null", nil // no event of the type has the field yet
+		}
+		return pgx.Identifier{e.Column}.Sanitize(), nil
+	case port.AggValue:
+		if e.Values != nil {
+			return b.arg(sqlValue(e.Kind, true, port.Scalar(e.Values))) + "::" + kindType(e.Kind) + "[]", nil
+		}
+		return b.arg(sqlValue(e.Kind, false, e.Value)) + "::" + kindType(e.Kind), nil
+	case port.AggKey:
+		return "k" + strconv.Itoa(e.Index), nil
+	case port.AggAgg:
+		return "a" + strconv.Itoa(e.Index), nil
+	}
+	args := make([]string, len(e.Args))
+	for i, a := range e.Args {
+		x, err := b.expr(a)
+		if err != nil {
+			return "", err
+		}
+		args[i] = x
+	}
+	switch e.Op {
+	case port.AggNot:
+		return "(not " + args[0] + ")", nil
+	case port.AggNeg:
+		return "(-" + args[0] + ")", nil
+	case port.AggIsNone:
+		return "(" + args[0] + " is null)", nil
+	case port.AggString:
+		return "(" + args[0] + ")::text", nil
+	case port.AggCoalesce:
+		return "coalesce(" + args[0] + ", " + args[1] + ")", nil
+	case port.AggIn:
+		return "(" + args[0] + " = any(" + args[1] + "))", nil
+	case port.AggDiv:
+		return "(" + args[0] + " / nullif(" + args[1] + ", 0))", nil
+	case port.AggDateIn:
+		return "((" + args[0] + " at time zone " + args[1] + ")::date)", nil
+	case port.AggHourIn:
+		return "(extract(hour from " + args[0] + " at time zone " + args[1] + ")::bigint)", nil
+	case port.AggWeekIn:
+		return "(date_trunc('week', " + args[0] + " at time zone " + args[1] + ")::date)", nil
+	case port.AggMonthIn:
+		return "(date_trunc('month', " + args[0] + " at time zone " + args[1] + ")::date)", nil
+	}
+	if op, ok := aggBinary[e.Op]; ok {
+		return "(" + args[0] + " " + op + " " + args[1] + ")", nil
+	}
+	return "", fmt.Errorf("analytics: operation %d", e.Op)
+}

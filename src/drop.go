@@ -43,6 +43,8 @@ func (s *Store) dropTenant(ctx context.Context, tenant port.Tenant) error {
 				return err
 			}
 		}
-		return nil
+		// The tenant's analytics, its own schema (compiler plan 0047).
+		_, err = tx.Exec(ctx, "drop schema if exists "+pgx.Identifier{analyticsSchema(tenant)}.Sanitize()+" cascade")
+		return err
 	})
 }
