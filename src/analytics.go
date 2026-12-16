@@ -667,3 +667,31 @@ func (s *Store) AggregateStream(ctx context.Context, tenant port.Tenant, q *port
 	}
 	return rows.Err()
 }
+
+var _ port.AnalyticsBI = (*Store)(nil)
+
+// EnsureBIUser gives a tenant's BI a login of its own that reads its
+// schema alone (compiler plan 0047, D11).
+func (s *Store) EnsureBIUser(ctx context.Context, tenant port.Tenant, password string) (string, error) {
+	if strings.ContainsAny(password, "'\\") || password == "" {
+		return "", errors.New("analytics: a password of letters and digits")
+	}
+	sch := analyticsSchema(tenant)
+	user := sch + "_bi"
+	role := pgx.Identifier{user}.Sanitize()
+	schema := pgx.Identifier{sch}.Sanitize()
+	stmts := []string{
+		`do $$ begin if not exists (select 1 from pg_roles where rolname = '` + user + `') then create role ` + role + ` login; end if; end $$`,
+		"alter role " + role + " login password '" + password + "' nosuperuser nocreatedb nocreaterole nobypassrls",
+		"create schema if not exists " + schema,
+		"grant usage on schema " + schema + " to " + role,
+		"grant select on all tables in schema " + schema + " to " + role,
+		"alter default privileges in schema " + schema + " grant select on tables to " + role,
+	}
+	for _, q := range stmts {
+		if _, err := s.pool.Exec(ctx, q); err != nil {
+			return "", fmt.Errorf("analytics: %w", err)
+		}
+	}
+	return user, nil
+}
