@@ -139,6 +139,9 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 				}
 			}
 		}
+		for _, r := range l.Rollups {
+			stmts = append(stmts, rollupDDL(tenant, &r)...)
+		}
 		for _, q := range stmts {
 			if _, err := s.pool.Exec(ctx, q); err != nil {
 				return fmt.Errorf("analytics: %s: %w", q, err)
@@ -146,6 +149,114 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 		}
 	}
 	return nil
+}
+
+// rollupTable keeps a rollup's groups; rollupDistinct a distinct count's
+// values per group.
+func rollupTable(t port.Tenant, name string) string {
+	return pgx.Identifier{analyticsSchema(t), "@R:" + name}.Sanitize()
+}
+
+func rollupDistinct(t port.Tenant, name, measure string) string {
+	return pgx.Identifier{analyticsSchema(t), "@R:" + name + ":" + measure}.Sanitize()
+}
+
+func rollupKeys(r *port.RollupTable) []string {
+	var out []string
+	for _, k := range r.Keys {
+		out = append(out, pgx.Identifier{k.Name}.Sanitize())
+	}
+	return out
+}
+
+// rollupDDL creates a rollup's tables: its groups unique by their keys (a
+// none key is a key like any other), a distinct count's values unique per
+// group.
+func rollupDDL(tenant port.Tenant, r *port.RollupTable) []string {
+	main := rollupTable(tenant, r.Name)
+	var cols []string
+	for _, k := range r.Keys {
+		cols = append(cols, pgx.Identifier{k.Name}.Sanitize()+" "+kindType(k.Kind))
+	}
+	keys := strings.Join(rollupKeys(r), ", ")
+	stmts := []string{"create table if not exists " + main + " (" + strings.Join(cols, ", ") + ")"}
+	for _, m := range r.Measures {
+		if m.Func == port.AggCountDistinct {
+			d := rollupDistinct(tenant, r.Name, m.Name)
+			stmts = append(stmts, "create table if not exists "+d+" ("+strings.Join(cols, ", ")+", v "+kindType(m.Kind)+")",
+				"create unique index if not exists "+pgx.Identifier{anIndexName(r.Name+"_"+m.Name, "d")}.Sanitize()+" on "+d+" ("+keys+", v) nulls not distinct")
+			continue
+		}
+		t := kindType(m.Kind)
+		if m.Func == port.AggCount {
+			t = "bigint"
+		}
+		stmts = append(stmts, "alter table "+main+" add column if not exists "+pgx.Identifier{m.Name}.Sanitize()+" "+t)
+	}
+	stmts = append(stmts, "create unique index if not exists "+pgx.Identifier{anIndexName(r.Name, "keys")}.Sanitize()+" on "+main+" ("+keys+") nulls not distinct")
+	return stmts
+}
+
+// queueRollup adds a batch's deltas to a rollup: counts and sums added,
+// the least minimum, the greatest maximum, a distinct count's new values.
+func queueRollup(batch *pgx.Batch, d port.RollupDeltas) {
+	r := d.Rollup
+	main := rollupTable(d.Tenant, r.Name)
+	cols := rollupKeys(r)
+	var set []string
+	var measures []int
+	for i, m := range r.Measures {
+		if m.Func == port.AggCountDistinct {
+			continue
+		}
+		n := pgx.Identifier{m.Name}.Sanitize()
+		cols = append(cols, n)
+		measures = append(measures, i)
+		switch m.Func {
+		case port.AggCount, port.AggSum:
+			set = append(set, n+" = coalesce("+main+"."+n+", 0) + coalesce(excluded."+n+", 0)")
+		case port.AggMin:
+			set = append(set, n+" = least("+main+"."+n+", excluded."+n+")")
+		case port.AggMax:
+			set = append(set, n+" = greatest("+main+"."+n+", excluded."+n+")")
+		}
+	}
+	ph := make([]string, len(cols))
+	for i := range ph {
+		ph[i] = "$" + strconv.Itoa(i+1)
+	}
+	q := "insert into " + main + " (" + strings.Join(cols, ", ") + ") values (" + strings.Join(ph, ", ") + ") on conflict (" +
+		strings.Join(rollupKeys(r), ", ") + ") do update set " + strings.Join(append(set, rollupKeys(r)[0]+" = excluded."+rollupKeys(r)[0]), ", ")
+	nk := len(r.Keys)
+	for _, g := range d.Groups {
+		args := make([]any, 0, len(cols))
+		for i, k := range r.Keys {
+			args = append(args, sqlValue(k.Kind, false, g[i]))
+		}
+		for _, i := range measures {
+			m := r.Measures[i]
+			args = append(args, sqlValue(m.Kind, false, g[nk+i]))
+		}
+		batch.Queue(q, args...)
+		for i, m := range r.Measures {
+			if m.Func != port.AggCountDistinct {
+				continue
+			}
+			values, _ := g[nk+i].([]port.Scalar)
+			dq := "insert into " + rollupDistinct(d.Tenant, r.Name, m.Name) + " (" + strings.Join(rollupKeys(r), ", ") + ", v) values ("
+			for j := range nk + 1 {
+				if j > 0 {
+					dq += ", "
+				}
+				dq += "$" + strconv.Itoa(j+1)
+			}
+			dq += ") on conflict do nothing"
+			for _, v := range values {
+				dargs := append(append([]any(nil), args[:nk]...), sqlValue(m.Kind, false, v))
+				batch.Queue(dq, dargs...)
+			}
+		}
+	}
 }
 
 // anIndexName is an analytics index's name: PostgreSQL keeps 63 bytes of it.
@@ -167,6 +278,9 @@ func (s *Store) AppendAnalytics(ctx context.Context, b *port.AnalyticsBatch) err
 		}
 		for _, sr := range b.Scopes {
 			queueScopes(batch, sr)
+		}
+		for _, d := range b.Rollups {
+			queueRollup(batch, d)
 		}
 		for tenant, pos := range b.Applied {
 			batch.Queue("insert into "+pgx.Identifier{analyticsSchema(tenant), "_applied"}.Sanitize()+
@@ -246,7 +360,7 @@ func (s *Store) AnalyticsApplied(ctx context.Context, tenant port.Tenant) (port.
 
 // ReplaceAnalytics drops a tenant's rows of the layout's types and writes
 // the rows anew in one transaction.
-func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *port.AnalyticsLayout, rows []port.AnalyticsRows, scopes []port.ScopeRows, upto port.Position) error {
+func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *port.AnalyticsLayout, rows []port.AnalyticsRows, scopes []port.ScopeRows, rollups []port.RollupDeltas, upto port.Position) error {
 	if err := s.EnsureAnalytics(ctx, l, []port.Tenant{tenant}); err != nil {
 		return err
 	}
@@ -269,6 +383,17 @@ func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *por
 		}
 		for _, sr := range scopes {
 			queueScopes(batch, sr)
+		}
+		for _, r := range l.Rollups {
+			batch.Queue("truncate " + rollupTable(tenant, r.Name))
+			for _, m := range r.Measures {
+				if m.Func == port.AggCountDistinct {
+					batch.Queue("truncate " + rollupDistinct(tenant, r.Name, m.Name))
+				}
+			}
+		}
+		for _, d := range rollups {
+			queueRollup(batch, d)
 		}
 		app := pgx.Identifier{analyticsSchema(tenant), "_applied"}.Sanitize()
 		batch.Queue("insert into "+app+" (pos) values ($1) on conflict (one) do update set pos = excluded.pos", int64(upto))
@@ -411,6 +536,13 @@ func (b *aggSQL) arg(v any) string {
 }
 
 func (b *aggSQL) build(tenant port.Tenant) (string, error) {
+	if b.q.Rollup != nil {
+		sql, err := b.rollupGroups(tenant)
+		if err != nil || b.q.Totals {
+			return sql, err
+		}
+		return b.tail(sql)
+	}
 	q := b.q
 	var sel, group []string
 	for i, k := range q.Keys {
@@ -462,8 +594,13 @@ func (b *aggSQL) build(tenant port.Tenant) (string, error) {
 	if q.Totals {
 		return sql, nil
 	}
-	// The groups' condition and order read the keys and the aggregates by
-	// their names: over the grouped rows.
+	return b.tail(sql)
+}
+
+// tail filters, orders and pages the groups of sql: the groups' condition
+// and order read the keys and the aggregates by their names.
+func (b *aggSQL) tail(sql string) (string, error) {
+	q := b.q
 	sql = "select * from (" + sql + ") g"
 	if q.Having != nil {
 		x, err := b.expr(q.Having)
@@ -566,6 +703,13 @@ var aggBinary = map[port.AggOp]string{
 func (b *aggSQL) expr(e *port.AggExpr) (string, error) {
 	switch e.Op {
 	case port.AggColumn:
+		if b.q.Rollup != nil {
+			// A rollup's key or measure.
+			if _, _, ok := b.q.Rollup.Column(e.Column); !ok {
+				return "", fmt.Errorf("analytics: rollup %s has no column %s", b.q.Rollup.Name, e.Column)
+			}
+			return pgx.Identifier{e.Column}.Sanitize(), nil
+		}
 		switch e.Column {
 		case "id":
 			return "_id", nil
@@ -694,4 +838,95 @@ func (s *Store) EnsureBIUser(ctx context.Context, tenant port.Tenant, password s
 		}
 	}
 	return user, nil
+}
+
+// rollupGroups is a read of a rollup (A7): its groups re-grouped — counts
+// and sums added, minimums and maximums taken — and each distinct count
+// from its values, joined by the keys.
+func (b *aggSQL) rollupGroups(tenant port.Tenant) (string, error) {
+	q, r := b.q, b.q.Rollup
+	var keys, on []string
+	for i, k := range q.Keys {
+		x, err := b.expr(k)
+		if err != nil {
+			return "", err
+		}
+		keys = append(keys, x+" as k"+strconv.Itoa(i))
+		on = append(on, "m.k"+strconv.Itoa(i)+" is not distinct from %[1]s.k"+strconv.Itoa(i))
+	}
+	where := ""
+	if q.Where != nil {
+		x, err := b.expr(q.Where)
+		if err != nil {
+			return "", err
+		}
+		where = " where coalesce(" + x + ", false)"
+	}
+	group := ""
+	if len(keys) > 0 {
+		var g []string
+		for i := range keys {
+			g = append(g, "k"+strconv.Itoa(i))
+		}
+		group = " group by " + strings.Join(g, ", ")
+	}
+	sel := append([]string(nil), keys...)
+	outer := []string{}
+	for i := range keys {
+		outer = append(outer, "m.k"+strconv.Itoa(i))
+	}
+	var joins string
+	for i, f := range q.Aggs {
+		name := "a" + strconv.Itoa(i)
+		if f.Func == port.AggCountDistinct {
+			col, ok := f.Arg.Column, f.Arg != nil && f.Arg.Op == port.AggColumn
+			if !ok {
+				return "", errors.New("analytics: a rollup's distinct count reads its measure")
+			}
+			d := "d" + strconv.Itoa(i)
+			sub := "select " + strings.Join(append(append([]string(nil), keys...), "count(distinct v) as c"), ", ") + " from " +
+				rollupDistinct(tenant, r.Name, col) + where + group
+			cond := "true"
+			if len(on) > 0 {
+				cond = fmt.Sprintf(strings.Join(on, " and "), d)
+			}
+			joins += " left join (" + sub + ") " + d + " on " + cond
+			outer = append(outer, "coalesce("+d+".c, 0) as "+name)
+			continue
+		}
+		x, err := b.rollupAgg(f)
+		if err != nil {
+			return "", err
+		}
+		sel = append(sel, x+" as "+name)
+		outer = append(outer, "m."+name)
+	}
+	if len(sel) == 0 {
+		sel = append(sel, "1 as one")
+	}
+	main := "select " + strings.Join(sel, ", ") + " from " + rollupTable(tenant, r.Name) + where + group
+	return "select " + strings.Join(outer, ", ") + " from (" + main + ") m" + joins, nil
+}
+
+// rollupAgg is an aggregate over a rollup's groups.
+func (b *aggSQL) rollupAgg(f port.AggFn) (string, error) {
+	if f.Func == port.AggCount {
+		return "count(*)", nil
+	}
+	x, err := b.expr(f.Arg)
+	if err != nil {
+		return "", err
+	}
+	switch f.Func {
+	case port.AggSum:
+		if f.Kind == port.AInt || f.Kind == port.ADuration {
+			return "coalesce(sum(" + x + "), 0)::bigint", nil
+		}
+		return "coalesce(sum(" + x + "), 0)", nil
+	case port.AggMin:
+		return "min(" + x + ")", nil
+	case port.AggMax:
+		return "max(" + x + ")", nil
+	}
+	return "", fmt.Errorf("analytics: aggregate %d over a rollup", f.Func)
 }
