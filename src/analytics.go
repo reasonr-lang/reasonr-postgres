@@ -124,8 +124,14 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 			name := anTable(tenant, t.Type)
 			stmts = append(stmts, "create table if not exists "+name+` (_pos bigint not null, _seq integer not null, _event text not null, _id `+
 				kindType(t.ID)+` not null, _at timestamptz not null, primary key (_pos, _seq))`)
-			for _, c := range t.Columns {
-				stmts = append(stmts, "alter table "+name+" add column if not exists "+pgx.Identifier{c.Name}.Sanitize()+" "+columnType(c))
+			// The columns in one statement: a new tenant's tables take one
+			// round trip each, not one per field.
+			if len(t.Columns) > 0 {
+				adds := make([]string, len(t.Columns))
+				for i, c := range t.Columns {
+					adds[i] = "add column if not exists " + pgx.Identifier{c.Name}.Sanitize() + " " + columnType(c)
+				}
+				stmts = append(stmts, "alter table "+name+" "+strings.Join(adds, ", "))
 			}
 			stmts = append(stmts,
 				"create index if not exists "+pgx.Identifier{anIndexName(t.Type, "at")}.Sanitize()+" on "+name+" using brin (_at)",
@@ -134,18 +140,30 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 				// The entities' current scope fields (compiler plan 0029), by id.
 				st := scopeTable(tenant, t.Type)
 				stmts = append(stmts, "create table if not exists "+st+" (id "+kindType(t.ID)+" primary key, _version bigint not null)")
-				for _, c := range t.Scope {
-					stmts = append(stmts, "alter table "+st+" add column if not exists "+pgx.Identifier{"@" + c.Name}.Sanitize()+" "+columnType(c))
+				adds := make([]string, len(t.Scope))
+				for i, c := range t.Scope {
+					adds[i] = "add column if not exists " + pgx.Identifier{"@" + c.Name}.Sanitize() + " " + columnType(c)
 				}
+				stmts = append(stmts, "alter table "+st+" "+strings.Join(adds, ", "))
 			}
 		}
 		for _, r := range l.Rollups {
 			stmts = append(stmts, rollupDDL(tenant, &r)...)
 		}
+		// One round trip for the tenant's statements, in order.
+		batch := &pgx.Batch{}
 		for _, q := range stmts {
-			if _, err := s.pool.Exec(ctx, q); err != nil {
+			batch.Queue(q)
+		}
+		br := s.pool.SendBatch(ctx, batch)
+		for _, q := range stmts {
+			if _, err := br.Exec(); err != nil {
+				br.Close()
 				return fmt.Errorf("analytics: %s: %w", q, err)
 			}
+		}
+		if err := br.Close(); err != nil {
+			return fmt.Errorf("analytics: %w", err)
 		}
 	}
 	return nil
