@@ -47,6 +47,40 @@ func anTable(t port.Tenant, typ string) string {
 	return pgx.Identifier{analyticsSchema(t), typ}.Sanitize()
 }
 
+// scopeTable keeps a type's entities' current scope fields.
+func scopeTable(t port.Tenant, typ string) string {
+	return pgx.Identifier{analyticsSchema(t), typ + "@scope"}.Sanitize()
+}
+
+// queueScopes upserts the entities' scope fields: a row replaces an older one.
+func queueScopes(batch *pgx.Batch, sr port.ScopeRows) {
+	cols := []string{"id", "_version"}
+	set := []string{"_version = excluded._version"}
+	for _, c := range sr.Table.Scope {
+		n := pgx.Identifier{"@" + c.Name}.Sanitize()
+		cols = append(cols, n)
+		set = append(set, n+" = excluded."+n)
+	}
+	ph := make([]string, len(cols))
+	for i := range ph {
+		ph[i] = "$" + strconv.Itoa(i+1)
+	}
+	st := scopeTable(sr.Tenant, sr.Table.Type)
+	q := "insert into " + st + " (" + strings.Join(cols, ", ") + ") values (" + strings.Join(ph, ", ") + ") on conflict (id) do update set " +
+		strings.Join(set, ", ") + " where " + st + "._version <= excluded._version"
+	for _, r := range sr.Rows {
+		args := []any{sqlValue(sr.Table.ID, false, r.ID), int64(r.Version)}
+		for i, c := range sr.Table.Scope {
+			var v port.Scalar
+			if i < len(r.Values) {
+				v = r.Values[i]
+			}
+			args = append(args, sqlValue(c.Kind, c.List, v))
+		}
+		batch.Queue(q, args...)
+	}
+}
+
 // columnType is a column's SQL type.
 func columnType(c port.AnalyticsColumn) string {
 	t := kindType(c.Kind)
@@ -96,6 +130,14 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 			stmts = append(stmts,
 				"create index if not exists "+pgx.Identifier{anIndexName(t.Type, "at")}.Sanitize()+" on "+name+" using brin (_at)",
 				"create index if not exists "+pgx.Identifier{anIndexName(t.Type, "event")}.Sanitize()+" on "+name+" (_event, _at)")
+			if len(t.Scope) > 0 {
+				// The entities' current scope fields (compiler plan 0029), by id.
+				st := scopeTable(tenant, t.Type)
+				stmts = append(stmts, "create table if not exists "+st+" (id "+kindType(t.ID)+" primary key, _version bigint not null)")
+				for _, c := range t.Scope {
+					stmts = append(stmts, "alter table "+st+" add column if not exists "+pgx.Identifier{"@" + c.Name}.Sanitize()+" "+columnType(c))
+				}
+			}
 		}
 		for _, q := range stmts {
 			if _, err := s.pool.Exec(ctx, q); err != nil {
@@ -122,6 +164,9 @@ func (s *Store) AppendAnalytics(ctx context.Context, b *port.AnalyticsBatch) err
 		batch := &pgx.Batch{}
 		for _, rows := range b.Rows {
 			queueRows(batch, rows)
+		}
+		for _, sr := range b.Scopes {
+			queueScopes(batch, sr)
 		}
 		for tenant, pos := range b.Applied {
 			batch.Queue("insert into "+pgx.Identifier{analyticsSchema(tenant), "_applied"}.Sanitize()+
@@ -201,7 +246,7 @@ func (s *Store) AnalyticsApplied(ctx context.Context, tenant port.Tenant) (port.
 
 // ReplaceAnalytics drops a tenant's rows of the layout's types and writes
 // the rows anew in one transaction.
-func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *port.AnalyticsLayout, rows []port.AnalyticsRows, upto port.Position) error {
+func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *port.AnalyticsLayout, rows []port.AnalyticsRows, scopes []port.ScopeRows, upto port.Position) error {
 	if err := s.EnsureAnalytics(ctx, l, []port.Tenant{tenant}); err != nil {
 		return err
 	}
@@ -211,9 +256,19 @@ func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *por
 				return err
 			}
 		}
+		for _, t := range l.Tables {
+			if len(t.Scope) > 0 {
+				if _, err := tx.Exec(ctx, "truncate "+scopeTable(tenant, t.Type)); err != nil {
+					return err
+				}
+			}
+		}
 		batch := &pgx.Batch{}
 		for _, r := range rows {
 			queueRows(batch, r)
+		}
+		for _, sr := range scopes {
+			queueScopes(batch, sr)
 		}
 		app := pgx.Identifier{analyticsSchema(tenant), "_applied"}.Sanitize()
 		batch.Queue("insert into "+app+" (pos) values ($1) on conflict (one) do update set pos = excluded.pos", int64(upto))
@@ -387,7 +442,17 @@ func (b *aggSQL) build(tenant port.Tenant) (string, error) {
 		}
 		where = append(where, "coalesce("+x+", false)")
 	}
-	sql := "select " + strings.Join(sel, ", ") + " from " + anTable(tenant, q.Table.Type)
+	from := anTable(tenant, q.Table.Type)
+	if q.Scope != nil {
+		// The caller's scopes over the entities' current fields.
+		x, err := b.expr(q.Scope)
+		if err != nil {
+			return "", err
+		}
+		from += " join " + scopeTable(tenant, q.Table.Type) + " on " + scopeTable(tenant, q.Table.Type) + ".id = _id"
+		where = append(where, "coalesce("+x+", false)")
+	}
+	sql := "select " + strings.Join(sel, ", ") + " from " + from
 	if len(where) > 0 {
 		sql += " where " + strings.Join(where, " and ")
 	}
@@ -508,6 +573,12 @@ func (b *aggSQL) expr(e *port.AggExpr) (string, error) {
 			return "_event", nil
 		case "committedAt":
 			return "_at", nil
+		}
+		if strings.HasPrefix(e.Column, "@") {
+			if b.q.Table.ScopeColumn(e.Column[1:]) == nil {
+				return "", fmt.Errorf("analytics: no scope field %s", e.Column[1:])
+			}
+			return pgx.Identifier{e.Column}.Sanitize(), nil
 		}
 		if b.q.Table.Column(e.Column) == nil {
 			return "null", nil // no event of the type has the field yet
