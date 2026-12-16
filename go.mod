@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/tycheg/reasonr-engine/port v0.7.7
+	github.com/tycheg/reasonr-engine/port v0.7.8
 )
 
 require (
