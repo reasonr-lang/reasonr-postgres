@@ -65,16 +65,21 @@ func (s *Store) ReadEvents(ctx context.Context, after, upto port.Position, limit
 var _ port.EventHistory = (*Store)(nil)
 
 // History reads the events of one entity newest first (port.EventHistory)
-// by the index ev_events_entity.
+// by the indexes ev_events_entity and ev_history_entity: the entity's own
+// events, then its archived history (position 0).
 func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id []byte, before port.HistoryCursor, limit int) ([]port.EventRecord, error) {
-	q := `select position, seq, name, args::text, at from ev_events
+	own := `select position, seq, name, args, at from ev_events
+		where tenant = $1 and entity_type = $2 and entity_id = $3::jsonb`
+	archived := `select 0::bigint, seq, name, args, at from ev_history
 		where tenant = $1 and entity_type = $2 and entity_id = $3::jsonb`
 	args := []any{string(tenant), typ, string(id)}
-	if before.Position != 0 {
-		q += ` and (position, seq) < ($4, $5)`
+	if before != (port.HistoryCursor{}) {
+		own += ` and (position, seq) < ($4, $5)`
+		archived += ` and (0::bigint, seq) < ($4, $5)`
 		args = append(args, int64(before.Position), before.Seq)
 	}
-	q += ` order by position desc, seq desc limit ` + strconv.Itoa(limit)
+	q := `select position, seq, name, args::text, at from (` + own + ` union all ` + archived + `) e
+		order by position desc, seq desc limit ` + strconv.Itoa(limit)
 	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -95,4 +100,52 @@ func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id 
 			Type: typ, ID: id, Name: name, Args: []byte(arg), At: at.UTC()})
 	}
 	return out, rows.Err()
+}
+
+var _ port.HistoryArchive = (*Store)(nil)
+
+// ArchiveEvents adds events to a tenant's archived history
+// (port.HistoryArchive); a repeated number is skipped.
+func (s *Store) ArchiveEvents(ctx context.Context, events []port.EventRecord) error {
+	b := &pgx.Batch{}
+	for _, e := range events {
+		b.Queue(`insert into ev_history (tenant, seq, entity_type, entity_id, name, args, at)
+			values ($1, $2, $3, $4, $5, $6, $7) on conflict do nothing`,
+			string(e.Tenant), e.Seq, e.Type, e.ID, e.Name, e.Args, e.At)
+		if b.Len() == 1000 {
+			if err := s.pool.SendBatch(ctx, b).Close(); err != nil {
+				return err
+			}
+			b = &pgx.Batch{}
+		}
+	}
+	if b.Len() == 0 {
+		return nil
+	}
+	return s.pool.SendBatch(ctx, b).Close()
+}
+
+// ArchivedEvents passes a tenant's archived history in the order of the
+// numbers (port.HistoryArchive).
+func (s *Store) ArchivedEvents(ctx context.Context, tenant port.Tenant, fn func(port.EventRecord) error) error {
+	rows, err := s.pool.Query(ctx, `select seq, entity_type, entity_id::text, name, args::text, at from ev_history
+		where tenant = $1 order by seq`, string(tenant))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			seq                 int
+			typ, id, name, args string
+			at                  time.Time
+		)
+		if err := rows.Scan(&seq, &typ, &id, &name, &args, &at); err != nil {
+			return err
+		}
+		if err := fn(port.EventRecord{Tenant: tenant, Seq: seq, Type: typ, ID: []byte(id), Name: name, Args: []byte(args), At: at.UTC()}); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
