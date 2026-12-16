@@ -437,6 +437,7 @@ func (b *aggSQL) build(tenant port.Tenant) (string, error) {
 		sql += " limit " + strconv.Itoa(q.Size+1) + " offset " + strconv.Itoa(b.offset)
 	case q.Limit > 0:
 		sql += " limit " + strconv.Itoa(q.Limit)
+	case q.Stream:
 	default:
 		sql += " limit 101" // more than 100 groups is the engine's error
 	}
@@ -558,4 +559,40 @@ func (b *aggSQL) expr(e *port.AggExpr) (string, error) {
 		return "(" + args[0] + " " + op + " " + args[1] + ")", nil
 	}
 	return "", fmt.Errorf("analytics: operation %d", e.Op)
+}
+
+// AggregateStream runs a stream's search: the rows as PostgreSQL sends
+// them, each passed on before the next is read, so a slow reader leaves
+// the answer in the connection, not in memory.
+func (s *Store) AggregateStream(ctx context.Context, tenant port.Tenant, q *port.AggQuery, fn func(group []port.Scalar) error) error {
+	b := &aggSQL{q: q}
+	sql, err := b.build(tenant)
+	if err != nil {
+		return err
+	}
+	rows, err := s.pool.Query(ctx, sql, b.args...)
+	if err != nil {
+		return fmt.Errorf("analytics: %w", err)
+	}
+	defer rows.Close()
+	kinds := append([]port.AnalyticsKind(nil), q.KeyKinds...)
+	for _, f := range q.Aggs {
+		kinds = append(kinds, aggKind(f))
+	}
+	g := make([]port.Scalar, len(kinds))
+	for rows.Next() {
+		vals, err := rows.Values()
+		if err != nil {
+			return err
+		}
+		for i := range kinds {
+			if g[i], err = scalarOf(kinds[i], vals[i]); err != nil {
+				return fmt.Errorf("analytics: value %d: %w", i, err)
+			}
+		}
+		if err := fn(g); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
