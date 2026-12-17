@@ -154,6 +154,10 @@ create table if not exists rt_forget_log (  -- the forget log (decision 13 of RF
   primary key (tenant, position, subject_type, subject_id)
 );
 create index if not exists rt_forget_log_at on rt_forget_log (at);
+create table if not exists rt_fences (  -- the tenants this main store holds or that left it (compiler plan 0047, A8)
+  tenant   text primary key,
+  moved_to text not null                -- the main store it went to; '' — held while it is moved
+);
 create table if not exists rt_features (     -- feature flag rollout (RFC §23.4)
   feature text not null,                     -- the full name: Ordering.tips
   tenant  text not null default '',          -- '' — all, or an actor in every tenant

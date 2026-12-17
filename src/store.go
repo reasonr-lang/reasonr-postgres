@@ -129,13 +129,18 @@ func (s *Store) Load(ctx context.Context, tenant port.Tenant, t *port.Table, id 
 	return rows[0], true, nil
 }
 
-// NextSequence allocates n sequence numbers (port.RowStore).
+// NextSequence allocates n sequence numbers (port.RowStore); a tenant the
+// store holds or that left it is refused (compiler plan 0047, A8).
 func (s *Store) NextSequence(ctx context.Context, tenant port.Tenant, typ string, n int) (int64, error) {
 	var last int64
-	err := s.pool.QueryRow(ctx, `insert into rt_sequences (tenant, type, value) values ($1, $2, $3)
+	err := s.pool.QueryRow(ctx, `insert into rt_sequences (tenant, type, value)
+		select $1, $2, $3 where not exists (select from rt_fences where tenant = $1)
 		on conflict (tenant, type) do update set value = rt_sequences.value + excluded.value returning value`,
 		string(tenant), typ, int64(n)).Scan(&last)
-	return last - int64(n) + 1, err
+	if err != nil {
+		return 0, s.fenced(ctx, s.pool, tenant, err)
+	}
+	return last - int64(n) + 1, nil
 }
 
 // Find searches rows by key columns (port.RowReader); a page is keyset
