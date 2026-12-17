@@ -2,7 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    # A release candidate's branch, release-X.Y.Z-rc.N: the release's
+    # checks, against the other repositories at the candidate's version.
+    branches: [main, "release-*-rc.*"]
   pull_request:
   workflow_dispatch:
 

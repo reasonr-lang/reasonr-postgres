@@ -26,3 +26,9 @@ func TestHubLink(t *testing.T) {
 	}
 	porttest.RunHubLink(t, func(t *testing.T) port.HubLink { return NewHub(pool, nil) })
 }
+
+// TestAnalytics: the analytics rows and aggregate searches (compiler plan
+// 0047) in a schema per tenant.
+func TestAnalytics(t *testing.T) {
+	porttest.RunAnalytics(t, func(t *testing.T) port.AnalyticsStore { return New(testPool(t, false), Options{}) })
+}

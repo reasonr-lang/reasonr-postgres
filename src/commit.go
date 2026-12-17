@@ -300,7 +300,10 @@ func (c *committer) forget(ctx context.Context) error {
 // and writes the outbox entry. Without forget the check and the write go in
 // one batch — one round trip to the database.
 func (c *committer) outbox(ctx context.Context, txid uint64, payload []byte) (port.Position, error) {
-	const insert = "insert into rt_outbox (tenant, txid, payload) values ($1, $2::text::xid8, $3) returning position"
+	// A tenant this store holds or that left it is refused (compiler plan
+	// 0047, A8): the insert waits for a fence being set (Fence locks the
+	// outbox), then reads it.
+	const insert = "insert into rt_outbox (tenant, txid, payload) select $1, $2::text::xid8, $3 where not exists (select from rt_fences where tenant = $1) returning position"
 	var pos port.Position
 	if len(c.u.Forget) > 0 {
 		if err := checkKeys(ctx, c.tx, c.tenant, c.u.Keys); err != nil {
@@ -310,7 +313,7 @@ func (c *committer) outbox(ctx context.Context, txid uint64, payload []byte) (po
 			return 0, err
 		}
 		err := c.tx.QueryRow(ctx, insert, string(c.tenant), strconv.FormatUint(txid, 10), payload).Scan(&pos)
-		return pos, err
+		return pos, c.s.fenced(ctx, c.tx, c.tenant, err)
 	}
 	sql, args, need := keysCheck(c.tenant, c.u.Keys)
 	b := &pgx.Batch{}
@@ -331,7 +334,7 @@ func (c *committer) outbox(ctx context.Context, txid uint64, payload []byte) (po
 	}
 	if err := br.QueryRow().Scan(&pos); err != nil {
 		_ = br.Close()
-		return 0, err
+		return 0, c.s.fenced(ctx, c.tx, c.tenant, err)
 	}
 	return pos, br.Close()
 }

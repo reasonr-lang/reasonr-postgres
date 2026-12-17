@@ -10,20 +10,28 @@ import (
 
 // DropTenant deletes all the data of a tenant: entity and projection rows,
 // timers, idempotency and personal data keys, the log (ephemeral test
-// tenants). Outbox entries stay: positions are shared by every tenant. The
+// tenants, a tenant moved to another main store: its fence stays). Outbox
+// entries stay: positions are shared by every tenant. The
 // forget log stays too, as in MongoDB: it is an audit record for a replay
 // after a restore from a backup (decision 13 of RFC §20).
 func (s *Store) DropTenant(ctx context.Context, tenant port.Tenant) error {
-	return retried(ctx, func() error { return s.dropTenant(ctx, tenant) })
+	return retried(ctx, func() error { return s.dropTenant(ctx, tenant, true) })
 }
 
-func (s *Store) dropTenant(ctx context.Context, tenant port.Tenant) error {
+// DropMoved deletes a tenant's rows of a main store it left
+// (port.TenantPlacement): its fence and its analytics stay — they may be
+// in this database too.
+func (s *Store) DropMoved(ctx context.Context, tenant port.Tenant) error {
+	return retried(ctx, func() error { return s.dropTenant(ctx, tenant, false) })
+}
+
+func (s *Store) dropTenant(ctx context.Context, tenant port.Tenant, analytics bool) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "select set_config('reasonr.tenant', $1, true)", string(tenant)); err != nil {
 			return err
 		}
 		rows, err := tx.Query(ctx, `select table_name from information_schema.columns
-			where table_schema = current_schema() and column_name = 'tenant' and table_name not in ('rt_outbox', 'rt_forget_log')`)
+			where table_schema = current_schema() and column_name = 'tenant' and table_name not in ('rt_outbox', 'rt_forget_log', 'rt_fences')`)
 		if err != nil {
 			return err
 		}
@@ -43,6 +51,11 @@ func (s *Store) dropTenant(ctx context.Context, tenant port.Tenant) error {
 				return err
 			}
 		}
-		return nil
+		if !analytics {
+			return nil
+		}
+		// The tenant's analytics, its own schema (compiler plan 0047).
+		_, err = tx.Exec(ctx, "drop schema if exists "+pgx.Identifier{analyticsSchema(tenant)}.Sanitize()+" cascade")
+		return err
 	})
 }
