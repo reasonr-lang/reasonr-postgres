@@ -225,9 +225,22 @@ type execer interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// ensureRuntime runs the system tables' DDL unless it ran already, and marks it.
+// ensureRuntime runs the system tables' DDL unless it ran already, and
+// marks it; q is a transaction.
 func ensureRuntime(ctx context.Context, q execer) error {
 	var mark *string
+	if err := q.QueryRow(ctx, "select obj_description(to_regclass('rt_schema_versions'), 'pg_class')").Scan(&mark); err != nil {
+		return err
+	}
+	if mark != nil && *mark == runtimeMark {
+		return nil
+	}
+	// Instances starting at once on a new database run it in turn (the
+	// lock is held to the end of the transaction, re-entrant in one), and
+	// the one that waited finds it ran.
+	if _, err := q.Exec(ctx, "select pg_advisory_xact_lock($1)", int64(ddlLock)); err != nil {
+		return err
+	}
 	if err := q.QueryRow(ctx, "select obj_description(to_regclass('rt_schema_versions'), 'pg_class')").Scan(&mark); err != nil {
 		return err
 	}
