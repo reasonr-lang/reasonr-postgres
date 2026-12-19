@@ -120,6 +120,18 @@ func (c *committer) run(ctx context.Context) (port.Position, error) {
 				}
 				continue
 			}
+			if w.Ensure {
+				if err := c.ensure(ctx, w); err != nil {
+					return 0, err
+				}
+				continue
+			}
+			if len(w.Increments) > 0 {
+				if err := c.increment(ctx, w); err != nil {
+					return 0, err
+				}
+				continue
+			}
 			if err := c.write(ctx, w.Table, w.Row, w.Row.Version > 0, w.Row.Version, w.Row.Version+1); err != nil {
 				return 0, err
 			}
@@ -181,6 +193,11 @@ func (c *committer) newKeys(ctx context.Context) error {
 // insert, an existing one — update with a check of the previous version
 // version. A unique index violation is *port.UniqueKeyViolation.
 func (c *committer) write(ctx context.Context, t *port.Table, r port.Row, existed bool, version, next uint64) error {
+	return c.put(ctx, t, r, existed, version, next, false)
+}
+
+// put is write; ensure — a new row that exists already is left as it is.
+func (c *committer) put(ctx context.Context, t *port.Table, r port.Row, existed bool, version, next uint64, ensure bool) error {
 	cols := []string{"tenant", "id", "version", "state"}
 	args := []any{string(c.tenant), r.ID, int64(next), r.State}
 	if t.Personal {
@@ -214,8 +231,75 @@ func (c *committer) write(ctx context.Context, t *port.Table, r port.Row, existe
 	if err != nil {
 		return unique(err, t)
 	}
-	if n == 0 {
+	if n == 0 && !ensure {
 		return port.ErrConflict
+	}
+	return nil
+}
+
+// ensure writes a row with version 1 if there is none; an existing one is
+// left unlocked (port.RowWrite.Ensure).
+func (c *committer) ensure(ctx context.Context, w *port.RowWrite) error {
+	return c.put(ctx, w.Table, w.Row, false, 0, 1, true)
+}
+
+// increment writes a blind write (compiler plan 0032): a new row as it
+// is, with version 1; an existing one gets the increments added to its
+// state and key columns and its version + 1, with no version check — the
+// row lock orders concurrent writes instead of failing them.
+func (c *committer) increment(ctx context.Context, w *port.RowWrite) error {
+	t, r := w.Table, w.Row
+	cols := []string{"tenant", "id", "version", "state"}
+	args := []any{string(c.tenant), r.ID, int64(1), r.State}
+	if t.Personal {
+		cols = append(cols, "sealed", "subjects")
+		args = append(args, nullJSON(r.Sealed), subjectTexts(r.Subjects))
+	}
+	for i, k := range t.Keys {
+		cols = append(cols, k.Name)
+		var v any
+		if i < len(r.Keys) {
+			v = r.Keys[i]
+		}
+		args = append(args, v)
+	}
+	vals := make([]string, len(cols))
+	for i := range cols {
+		vals[i] = "$" + strconv.Itoa(i+1)
+	}
+	param := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	set := []string{"version = t.version + 1"}
+	state := "t.state"
+	for _, inc := range w.Increments {
+		field, delta := param(inc.Field), param(inc.Delta)
+		typ := "bigint"
+		switch {
+		case inc.Kind == port.ColFloat:
+			typ = "float8"
+		case inc.Kind == port.ColNumeric:
+			typ = "numeric"
+		case inc.Small:
+			typ = "int" // a sum over 32 bits fails the commit (integer out of range)
+		}
+		sum := fmt.Sprintf("(coalesce((t.state->>%s::text)::%s, 0) + %s::%s)", field, typ, delta, typ)
+		if inc.Kind == port.ColNumeric {
+			// The canonical form of a decimal: no trailing zeros of the fraction.
+			state = fmt.Sprintf("jsonb_set(%s, array[%s::text], to_jsonb(trim_scale%s::text))", state, field, sum)
+		} else {
+			state = fmt.Sprintf("jsonb_set(%s, array[%s::text], to_jsonb(%s))", state, field, sum)
+		}
+		if inc.Column != "" {
+			set = append(set, fmt.Sprintf("%s = coalesce(t.%s, 0) + %s::%s", inc.Column, inc.Column, delta, typ))
+		}
+	}
+	set = append(set, "state = "+state)
+	sql := fmt.Sprintf("insert into %s as t (%s) values (%s) on conflict (tenant, id) do update set %s",
+		tableName(t), strings.Join(cols, ", "), strings.Join(vals, ", "), strings.Join(set, ", "))
+	if _, err := c.exec(ctx, sql, args...); err != nil {
+		return unique(err, t)
 	}
 	return nil
 }

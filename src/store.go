@@ -91,7 +91,8 @@ func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 
 // Capabilities: everything except full-text search.
 func (s *Store) Capabilities() port.Capabilities {
-	return port.Capabilities{Transactions: true, Unique: true, Conds: port.AllConds | port.TextConds, SortDesc: true, Pages: true, Scan: true, Personal: true}
+	return port.Capabilities{Transactions: true, Unique: true, Conds: port.AllConds | port.TextConds, SortDesc: true, Pages: true, Scan: true, Personal: true,
+		Increments: true}
 }
 
 // querier is a connection, a transaction or a pool.
