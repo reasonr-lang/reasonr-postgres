@@ -129,6 +129,7 @@ create table if not exists ev_events (   -- the event store (port.EventLog)
 );
 create index if not exists ev_events_entity on ev_events (tenant, entity_type, entity_id, position, seq);
 alter table ev_events add column if not exists sealed jsonb; -- ciphertexts of personal arguments
+alter table ev_events add column if not exists by text;      -- who made the unit of work (compiler plan 0049)
 create table if not exists ev_history (  -- the archived history of an import (port.HistoryArchive, RFC §32)
   tenant      text        not null,
   seq         int         not null,     -- the number in the order of time, from 1

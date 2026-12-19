@@ -19,9 +19,9 @@ import (
 func (s *Store) Append(ctx context.Context, events []port.EventRecord) error {
 	b := &pgx.Batch{}
 	for _, e := range events {
-		b.Queue(`insert into ev_events (tenant, position, entity, seq, entity_type, entity_id, version, name, args, sealed, at)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) on conflict do nothing`,
-			string(e.Tenant), int64(e.Position), e.Entity, e.Seq, e.Type, e.ID, int64(e.Version), e.Name, e.Args, nullJSON(e.Sealed), e.At)
+		b.Queue(`insert into ev_events (tenant, position, entity, seq, entity_type, entity_id, version, name, args, sealed, at, by)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nullif($12, '')) on conflict do nothing`,
+			string(e.Tenant), int64(e.Position), e.Entity, e.Seq, e.Type, e.ID, int64(e.Version), e.Name, e.Args, nullJSON(e.Sealed), e.At, e.By)
 	}
 	if b.Len() == 0 {
 		return nil
@@ -35,7 +35,7 @@ var _ port.EventFeed = (*Store)(nil)
 // arguments as written, personal ones null. The field order in the argument
 // JSON is the jsonb order, not the schema's.
 func (s *Store) ReadEvents(ctx context.Context, after, upto port.Position, limit int) ([]port.EventRecord, error) {
-	q := `select tenant, position, seq, entity_type, entity_id::text, name, args::text, at from ev_events
+	q := `select tenant, position, seq, entity_type, entity_id::text, name, args::text, at, coalesce(by, '') from ev_events
 		where position > $1 and position <= $2 order by position, entity, seq`
 	if limit > 0 {
 		q += " limit " + strconv.Itoa(limit)
@@ -48,16 +48,16 @@ func (s *Store) ReadEvents(ctx context.Context, after, upto port.Position, limit
 	var out []port.EventRecord
 	for rows.Next() {
 		var (
-			tenant, typ, id, name, args string
-			pos                         int64
-			seq                         int
-			at                          time.Time
+			tenant, typ, id, name, args, by string
+			pos                             int64
+			seq                             int
+			at                              time.Time
 		)
-		if err := rows.Scan(&tenant, &pos, &seq, &typ, &id, &name, &args, &at); err != nil {
+		if err := rows.Scan(&tenant, &pos, &seq, &typ, &id, &name, &args, &at, &by); err != nil {
 			return nil, err
 		}
 		out = append(out, port.EventRecord{Tenant: port.Tenant(tenant), Position: port.Position(pos), Seq: seq,
-			Type: typ, Name: name, ID: []byte(id), At: at.UTC(), Args: []byte(args)})
+			Type: typ, Name: name, ID: []byte(id), At: at.UTC(), Args: []byte(args), By: by})
 	}
 	return out, rows.Err()
 }
@@ -68,9 +68,9 @@ var _ port.EventHistory = (*Store)(nil)
 // by the indexes ev_events_entity and ev_history_entity: the entity's own
 // events, then its archived history (position 0).
 func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id []byte, before port.HistoryCursor, limit int) ([]port.EventRecord, error) {
-	own := `select position, seq, name, args, at from ev_events
+	own := `select position, seq, name, args, at, coalesce(by, '') as by from ev_events
 		where tenant = $1 and entity_type = $2 and entity_id = $3::jsonb`
-	archived := `select 0::bigint, seq, name, args, at from ev_history
+	archived := `select 0::bigint, seq, name, args, at, '' from ev_history
 		where tenant = $1 and entity_type = $2 and entity_id = $3::jsonb`
 	args := []any{string(tenant), typ, string(id)}
 	if before != (port.HistoryCursor{}) {
@@ -78,7 +78,7 @@ func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id 
 		archived += ` and (0::bigint, seq) < ($4, $5)`
 		args = append(args, int64(before.Position), before.Seq)
 	}
-	q := `select position, seq, name, args::text, at from (` + own + ` union all ` + archived + `) e
+	q := `select position, seq, name, args::text, at, by from (` + own + ` union all ` + archived + `) e
 		order by position desc, seq desc limit ` + strconv.Itoa(limit)
 	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
@@ -88,16 +88,16 @@ func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id 
 	var out []port.EventRecord
 	for rows.Next() {
 		var (
-			pos       int64
-			seq       int
-			name, arg string
-			at        time.Time
+			pos           int64
+			seq           int
+			name, arg, by string
+			at            time.Time
 		)
-		if err := rows.Scan(&pos, &seq, &name, &arg, &at); err != nil {
+		if err := rows.Scan(&pos, &seq, &name, &arg, &at, &by); err != nil {
 			return nil, err
 		}
 		out = append(out, port.EventRecord{Tenant: tenant, Position: port.Position(pos), Seq: seq,
-			Type: typ, ID: id, Name: name, Args: []byte(arg), At: at.UTC()})
+			Type: typ, ID: id, Name: name, Args: []byte(arg), At: at.UTC(), By: by})
 	}
 	return out, rows.Err()
 }
