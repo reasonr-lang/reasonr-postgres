@@ -165,6 +165,28 @@ create table if not exists rt_features (     -- feature flag rollout (RFC §23.4
   actor   text not null default '',          -- Ordering.Customer:<id>
   primary key (feature, tenant, role, actor)
 );
+create table if not exists rt_telemetry (     -- the logs' and traces' run-time switches (compiler plan 0048)
+  key        text        not null,           -- logs.level, traces.sample
+  tenant     text        not null default '', -- '' — every tenant
+  context    text        not null default '',
+  method     text        not null default '', -- Context.Type.Method
+  value      text        not null,
+  expires    timestamptz,                    -- null — never
+  primary key (key, tenant, context, method)
+);
+create table if not exists rt_telemetry_log (  -- their journal
+  id         bigserial   primary key,
+  at         timestamptz not null,
+  by         text        not null,
+  key        text        not null,
+  tenant     text        not null,
+  context    text        not null,
+  method     text        not null,
+  value      text        not null,
+  old        text        not null,
+  reset      boolean     not null,
+  expires    timestamptz
+);
 create table if not exists rt_feature_log (  -- the rollout change log
   id         bigserial   primary key,
   at         timestamptz not null,
