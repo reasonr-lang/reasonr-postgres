@@ -78,6 +78,9 @@ func New(pool *pgxpool.Pool, opts Options) *Store {
 	return &Store{pool: pool, rls: opts.RLS, log: log, plans: opts.Plans, gaps: map[port.Position]uint64{}}
 }
 
+// Ping answers whether the server can be reached now (port.Pinger).
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+
 // Close closes the connection pool.
 func (s *Store) Close() error {
 	s.notifyOnce.Do(func() {}) // the notifier will not start anymore
