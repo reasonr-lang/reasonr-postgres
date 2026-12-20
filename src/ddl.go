@@ -146,6 +146,17 @@ create table if not exists ev_calls (    -- the call journal (port.CallLog, comp
 );
 create index if not exists ev_calls_entity on ev_calls (tenant, entity_type, entity_id, position);
 create index if not exists ev_calls_at on ev_calls (at);
+create table if not exists rt_usage (     -- the parts of a program that ran (port.UsageStore, compiler plan 0051)
+  program text    not null,               -- the program's hash
+  day     date    not null,               -- a day, or the first of a month
+  month   boolean not null default false,
+  bits    bytea   not null,
+  primary key (program, day, month)
+);
+create table if not exists rt_usage_units (  -- a program's units by name, in the order of its bits
+  program text primary key,
+  units   jsonb not null
+);
 create table if not exists ev_history (  -- the archived history of an import (port.HistoryArchive, RFC §32)
   tenant      text        not null,
   seq         int         not null,     -- the number in the order of time, from 1

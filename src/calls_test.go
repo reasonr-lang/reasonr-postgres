@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -37,5 +38,53 @@ func TestCalls(t *testing.T) {
 	}
 	if got, _ := s.ReadCalls(ctx, porttest.T2, port.CallQuery{Position: 2}); len(got) != 0 {
 		t.Error("another tenant reads the call")
+	}
+}
+
+// TestUsageBits: the usage bits OR-ed by day, read from the window, and
+// past it merged into the month (compiler plan 0051, G6).
+func TestUsageBits(t *testing.T) {
+	ctx := context.Background()
+	s := laid(t, Options{})
+	prog := fmt.Sprintf("p%d", time.Now().UnixNano())
+	now := time.Now().UTC()
+	old := now.AddDate(0, 0, -45)
+	if err := s.PutUsageBits(ctx, prog, now, []byte(`[{"name":"A.x","kind":"command"}]`), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutUsageBits(ctx, prog, now, nil, []byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutUsageBits(ctx, prog, old, nil, []byte{4}); err != nil {
+		t.Fatal(err)
+	}
+	rows, units, err := s.UsageBits(ctx, now.AddDate(0, 0, -1))
+	if err != nil || units[prog] == nil {
+		t.Fatalf("%v %v", units, err)
+	}
+	got := byte(0)
+	for _, r := range rows {
+		if r.Program == prog {
+			got |= r.Bits[0]
+		}
+	}
+	if got != 3 {
+		t.Errorf("today's bits %b", got)
+	}
+	if err := s.MergeUsageBits(ctx, now.AddDate(0, 0, -30)); err != nil {
+		t.Fatal(err)
+	}
+	rows, _, err = s.UsageBits(ctx, old.AddDate(0, 0, -1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	months := 0
+	for _, r := range rows {
+		if r.Program == prog && r.Month && r.Bits[0] == 4 {
+			months++
+		}
+	}
+	if months != 1 {
+		t.Errorf("the merged month: %+v", rows)
 	}
 }
