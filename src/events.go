@@ -35,7 +35,7 @@ var _ port.EventFeed = (*Store)(nil)
 // arguments as written, personal ones null. The field order in the argument
 // JSON is the jsonb order, not the schema's.
 func (s *Store) ReadEvents(ctx context.Context, after, upto port.Position, limit int) ([]port.EventRecord, error) {
-	q := `select tenant, position, seq, entity_type, entity_id::text, name, args::text, at, coalesce(by, '') from ev_events
+	q := `select tenant, position, seq, entity_type, entity_id::text, name, args::text, at, coalesce(by, ''), coalesce(sealed::text, '') from ev_events
 		where position > $1 and position <= $2 order by position, entity, seq`
 	if limit > 0 {
 		q += " limit " + strconv.Itoa(limit)
@@ -48,16 +48,20 @@ func (s *Store) ReadEvents(ctx context.Context, after, upto port.Position, limit
 	var out []port.EventRecord
 	for rows.Next() {
 		var (
-			tenant, typ, id, name, args, by string
-			pos                             int64
-			seq                             int
-			at                              time.Time
+			tenant, typ, id, name, args, by, sealed string
+			pos                                     int64
+			seq                                     int
+			at                                      time.Time
 		)
-		if err := rows.Scan(&tenant, &pos, &seq, &typ, &id, &name, &args, &at, &by); err != nil {
+		if err := rows.Scan(&tenant, &pos, &seq, &typ, &id, &name, &args, &at, &by, &sealed); err != nil {
 			return nil, err
 		}
-		out = append(out, port.EventRecord{Tenant: port.Tenant(tenant), Position: port.Position(pos), Seq: seq,
-			Type: typ, Name: name, ID: []byte(id), At: at.UTC(), Args: []byte(args), By: by})
+		r := port.EventRecord{Tenant: port.Tenant(tenant), Position: port.Position(pos), Seq: seq,
+			Type: typ, Name: name, ID: []byte(id), At: at.UTC(), Args: []byte(args), By: by}
+		if sealed != "" {
+			r.Sealed = []byte(sealed) // the ciphertexts the bus carries to the framework's processes
+		}
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }
