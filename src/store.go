@@ -131,15 +131,16 @@ func (s *Store) Load(ctx context.Context, tenant port.Tenant, t *port.Table, id 
 }
 
 // NextSequence allocates n sequence numbers (port.RowStore); a tenant the
-// store holds or that left it is refused (compiler plan 0047, A8).
+// store holds or that left it is refused (compiler plan 0047, A8), and so
+// is a bounded context (plan 0050, C5).
 func (s *Store) NextSequence(ctx context.Context, tenant port.Tenant, typ string, n int) (int64, error) {
 	var last int64
 	err := s.pool.QueryRow(ctx, `insert into rt_sequences (tenant, type, value)
-		select $1, $2, $3 where not exists (select from rt_fences where tenant = $1)
+		select $1, $2, $3 where not exists (select from rt_fences where tenant = $1 or tenant = $4)
 		on conflict (tenant, type) do update set value = rt_sequences.value + excluded.value returning value`,
-		string(tenant), typ, int64(n)).Scan(&last)
+		string(tenant), typ, int64(n), contextFence(typeContext(typ))).Scan(&last)
 	if err != nil {
-		return 0, s.fenced(ctx, s.pool, tenant, err)
+		return 0, s.fenced(ctx, s.pool, tenant, []string{contextFence(typeContext(typ))}, err)
 	}
 	return last - int64(n) + 1, nil
 }

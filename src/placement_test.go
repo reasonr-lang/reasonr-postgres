@@ -138,3 +138,58 @@ func TestFence(t *testing.T) {
 		t.Errorf("unfenced: %v", err)
 	}
 }
+
+// TestContextFence: a bounded context held or moved (compiler plan 0050,
+// C5) — a unit that changes its records is refused, the others commit; its
+// types' sequence numbers are refused too; dropped, its rows go and its
+// fence stays.
+func TestContextFence(t *testing.T) {
+	ctx := context.Background()
+	s := laid(t, Options{})
+	sales := func(r port.Row) *port.UnitRecord {
+		u := write(r)
+		u.Fences = []string{"Sales"}
+		return u
+	}
+	if _, err := s.Commit(ctx, porttest.T1, sales(order(41, 0, "s1"))); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.NextSequence(ctx, porttest.T1, "Sales.Order", 5); err != nil || n != 1 {
+		t.Fatalf("a sequence: %d %v", n, err)
+	}
+	fence := port.ContextFence("Sales")
+	if err := s.Fence(ctx, fence, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Commit(ctx, porttest.T1, sales(order(42, 0, "s2"))); !port.Unavailable(err) {
+		t.Errorf("a held context's commit: %v", err)
+	}
+	if _, err := s.NextSequence(ctx, porttest.T1, "Sales.Order", 1); !port.Unavailable(err) {
+		t.Errorf("a held context's sequence: %v", err)
+	}
+	if _, err := s.Commit(ctx, porttest.T1, write(order(43, 0, "o1"))); err != nil {
+		t.Errorf("another context's commit: %v", err)
+	}
+	if _, err := s.NextSequence(ctx, porttest.T1, "Billing.Invoice", 1); err != nil {
+		t.Errorf("another context's sequence: %v", err)
+	}
+	if err := s.Fence(ctx, fence, "own"); err != nil {
+		t.Fatal(err)
+	}
+	var moved *port.TenantMoved
+	if _, err := s.Commit(ctx, porttest.T2, sales(order(44, 0, "s3"))); !errors.As(err, &moved) || moved.To != "own" || moved.Tenant != fence {
+		t.Errorf("a moved context's commit: %v", err)
+	}
+	if err := s.DropContext(ctx, porttest.T1, "Sales"); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := s.Fenced(ctx); f[fence] != "own" {
+		t.Error("the fence is dropped with the context")
+	}
+	if err := s.Unfence(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.NextSequence(ctx, porttest.T1, "Sales.Order", 1); err != nil || n != 1 {
+		t.Errorf("the dropped context's sequence: %d %v", n, err)
+	}
+}

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -21,16 +22,32 @@ var (
 	_ port.KeyTransfer     = (*Store)(nil)
 )
 
-// fenced turns a write the fence refused (no row) into TenantMoved.
-func (s *Store) fenced(ctx context.Context, q querier, tenant port.Tenant, err error) error {
+// fenced turns a write the fence refused (no row) into TenantMoved: the
+// tenant's fence, or that of a bounded context of the write (fences, their
+// keys; compiler plan 0050, C5).
+func (s *Store) fenced(ctx context.Context, q querier, tenant port.Tenant, fences []string, err error) error {
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	var to string
-	if qerr := q.QueryRow(ctx, "select moved_to from rt_fences where tenant = $1", string(tenant)).Scan(&to); qerr != nil {
+	var who, to string
+	if qerr := q.QueryRow(ctx, "select tenant, moved_to from rt_fences where tenant = $1 or tenant = any($2::text[]) order by tenant = $1 desc limit 1",
+		string(tenant), fences).Scan(&who, &to); qerr != nil {
 		return errors.Join(err, qerr)
 	}
-	return &port.TenantMoved{Tenant: tenant, To: to}
+	return &port.TenantMoved{Tenant: port.Tenant(who), To: to}
+}
+
+// contextFence is the fence key of a bounded context; "@" — none, which no
+// fence has.
+func contextFence(cx string) string { return string(port.ContextFence(cx)) }
+
+// typeContext is the bounded context of a type's name: Billing of
+// Billing.Account; "" — none.
+func typeContext(typ string) string {
+	if cx, _, ok := strings.Cut(typ, "."); ok {
+		return cx
+	}
+	return ""
 }
 
 // Fence — port.TenantPlacement.

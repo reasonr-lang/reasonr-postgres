@@ -387,7 +387,11 @@ func (c *committer) outbox(ctx context.Context, txid uint64, payload []byte) (po
 	// A tenant this store holds or that left it is refused (compiler plan
 	// 0047, A8): the insert waits for a fence being set (Fence locks the
 	// outbox), then reads it.
-	const insert = "insert into rt_outbox (tenant, txid, payload) select $1, $2::text::xid8, $3 where not exists (select from rt_fences where tenant = $1) returning position"
+	const insert = "insert into rt_outbox (tenant, txid, payload) select $1, $2::text::xid8, $3 where not exists (select from rt_fences where tenant = $1 or tenant = any($4::text[])) returning position"
+	fences := make([]string, len(c.u.Fences)) // its bounded contexts moved (plan 0050, C5)
+	for i, cx := range c.u.Fences {
+		fences[i] = contextFence(cx)
+	}
 	var pos port.Position
 	if len(c.u.Forget) > 0 {
 		if err := checkKeys(ctx, c.tx, c.tenant, c.u.Keys); err != nil {
@@ -396,15 +400,15 @@ func (c *committer) outbox(ctx context.Context, txid uint64, payload []byte) (po
 		if err := c.forget(ctx); err != nil {
 			return 0, err
 		}
-		err := c.tx.QueryRow(ctx, insert, string(c.tenant), strconv.FormatUint(txid, 10), payload).Scan(&pos)
-		return pos, c.s.fenced(ctx, c.tx, c.tenant, err)
+		err := c.tx.QueryRow(ctx, insert, string(c.tenant), strconv.FormatUint(txid, 10), payload, fences).Scan(&pos)
+		return pos, c.s.fenced(ctx, c.tx, c.tenant, fences, err)
 	}
 	sql, args, need := keysCheck(c.tenant, c.u.Keys)
 	b := &pgx.Batch{}
 	if need != nil {
 		b.Queue(sql, args...)
 	}
-	b.Queue(insert, string(c.tenant), strconv.FormatUint(txid, 10), payload)
+	b.Queue(insert, string(c.tenant), strconv.FormatUint(txid, 10), payload, fences)
 	br := c.tx.SendBatch(ctx, b)
 	if need != nil {
 		rows, err := br.Query()
@@ -418,7 +422,7 @@ func (c *committer) outbox(ctx context.Context, txid uint64, payload []byte) (po
 	}
 	if err := br.QueryRow().Scan(&pos); err != nil {
 		_ = br.Close()
-		return 0, c.s.fenced(ctx, c.tx, c.tenant, err)
+		return 0, c.s.fenced(ctx, c.tx, c.tenant, fences, err)
 	}
 	return pos, br.Close()
 }
