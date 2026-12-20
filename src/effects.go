@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -202,31 +203,136 @@ func (s *Store) Trim(ctx context.Context, upto port.Position, before time.Time) 
 }
 
 // Wait waits for an outbox entry after the position after
-// (port.Outbox): LISTEN reasonr_outbox, with a check every second in
-// case a notification is lost.
+// (port.Outbox): the store's one LISTEN reasonr_outbox (outboxListener),
+// with a check every second in case a notification is lost. A waiter holds
+// no connection of the pool: one each took the pool from the commands (a
+// small machine's pool of four, three waiters and the hub's listener, left
+// none).
 func (s *Store) Wait(ctx context.Context, after port.Position) error {
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Release()
-	if _, err := conn.Exec(ctx, "listen reasonr_outbox"); err != nil {
-		return err
-	}
-	defer func() { _, _ = conn.Exec(context.WithoutCancel(ctx), "unlisten reasonr_outbox") }()
+	s.waiting(1)
+	defer s.waiting(-1)
 	for {
+		wake := s.outboxWake() // before the check: a notification after it wakes
 		var last int64
-		if err := conn.QueryRow(ctx, "select coalesce(max(position), 0) from rt_outbox").Scan(&last); err != nil {
+		if err := s.pool.QueryRow(ctx, "select coalesce(max(position), 0) from rt_outbox").Scan(&last); err != nil {
 			return err
 		}
 		if port.Position(last) > after {
 			return nil
 		}
-		wctx, cancel := context.WithTimeout(ctx, time.Second)
-		_, err := conn.Conn().WaitForNotification(wctx)
-		cancel()
-		if err != nil && ctx.Err() != nil {
+		t := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			t.Stop()
 			return ctx.Err()
+		case <-wake:
+		case <-t.C:
+		}
+		t.Stop()
+	}
+}
+
+// outboxListener is the connection that listens to reasonr_outbox for the
+// store's waiters: a connection of its own, outside the pool, while there
+// are waiters and listenLinger after the last.
+type outboxListener struct {
+	mu      sync.Mutex
+	wake    chan struct{} // closed on the next notification
+	waiters int
+	stop    context.CancelFunc // the listener runs
+	done    chan struct{}
+	closed  bool // no listener starts (Close)
+}
+
+// listenLinger is how long the listener stays after the last waiter: the
+// engine's waiters wait again at once.
+const listenLinger = 10 * time.Second
+
+// waiting counts a waiter in or out, the listener started for the first.
+func (s *Store) waiting(n int) {
+	l := &s.listener
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.waiters += n
+	if l.waiters > 0 && l.stop == nil && !l.closed {
+		ctx, cancel := context.WithCancel(context.Background())
+		l.stop, l.done = cancel, make(chan struct{})
+		go s.listenOutbox(ctx, l.done)
+	}
+}
+
+// outboxWake returns the channel the next notification closes.
+func (s *Store) outboxWake() <-chan struct{} {
+	l := &s.listener
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.wake == nil {
+		l.wake = make(chan struct{})
+	}
+	return l.wake
+}
+
+func (s *Store) wakeWaiters() {
+	l := &s.listener
+	l.mu.Lock()
+	if l.wake != nil {
+		close(l.wake)
+		l.wake = nil
+	}
+	l.mu.Unlock()
+}
+
+// listenOutbox listens until ctx ends or no one waits; a connection that
+// fails is replaced after a second, the waiters checking every second
+// meanwhile.
+func (s *Store) listenOutbox(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	for {
+		idle, err := s.listenOnce(ctx)
+		if idle || ctx.Err() != nil {
+			return
+		}
+		s.log.Warn("postgres: the outbox listener stopped", "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// listenOnce listens on one connection; idle is that it stopped for want
+// of waiters.
+func (s *Store) listenOnce(ctx context.Context) (idle bool, err error) {
+	conn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig.Copy())
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	if _, err := conn.Exec(ctx, "listen reasonr_outbox"); err != nil {
+		return false, err
+	}
+	s.wakeWaiters() // what was committed while no one listened
+	for {
+		wctx, cancel := context.WithTimeout(ctx, listenLinger)
+		_, err := conn.WaitForNotification(wctx)
+		cancel()
+		switch {
+		case err == nil:
+			s.wakeWaiters()
+		case ctx.Err() != nil:
+			return false, ctx.Err()
+		case wctx.Err() != nil:
+			l := &s.listener
+			l.mu.Lock()
+			if l.waiters == 0 {
+				l.stop = nil
+				l.mu.Unlock()
+				return true, nil
+			}
+			l.mu.Unlock()
+		default:
+			return false, err
 		}
 	}
 }

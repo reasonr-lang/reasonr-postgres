@@ -3,7 +3,7 @@ GO ?= go
 # otherwise they are skipped: make pg-up, then
 # REASONR_TEST_POSTGRES=postgres://reasonr:reasonr@localhost:55432/reasonr make test
 
-.PHONY: all check fmt-check vet lint test test-race pg-up pg-down
+.PHONY: all check fmt-check vet lint test test-race pg-up pg-down api-diff
 
 all: check
 
@@ -29,3 +29,8 @@ pg-up:
 
 pg-down:
 	docker rm -f reasonr-pg
+
+# The Go API changes since the last release (compiler plan 0056, F3): an
+# incompatible one fails unless a commit says why (Breaks-API: <why>).
+api-diff:
+	ci/api-diff.sh .

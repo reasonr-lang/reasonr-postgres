@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,12 +38,15 @@ type Store struct {
 	notifyCh   chan struct{}
 	notifyStop context.CancelFunc
 
+	listener outboxListener // the waiters' LISTEN (effects.go)
+
 	ddlMu   sync.Mutex
 	ddlDone bool // the system tables are created (runtimeTables)
 }
 
 var (
 	_ port.RowStore         = (*Store)(nil)
+	_ port.RowBatchReader   = (*Store)(nil)
 	_ port.AsyncProjections = (*Store)(nil)
 	_ port.TimerStore       = (*Store)(nil)
 	_ port.Outbox           = (*Store)(nil)
@@ -76,11 +80,22 @@ func New(pool *pgxpool.Pool, opts Options) *Store {
 	return &Store{pool: pool, rls: opts.RLS, log: log, plans: opts.Plans, gaps: map[port.Position]uint64{}}
 }
 
+// Ping answers whether the server can be reached now (port.Pinger).
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+
 // Close closes the connection pool.
 func (s *Store) Close() error {
 	s.notifyOnce.Do(func() {}) // the notifier will not start anymore
 	if s.notifyStop != nil {
 		s.notifyStop()
+	}
+	s.listener.mu.Lock()
+	s.listener.closed = true
+	stop, done := s.listener.stop, s.listener.done
+	s.listener.mu.Unlock()
+	if stop != nil {
+		stop()
+		<-done
 	}
 	s.pool.Close()
 	return nil
@@ -128,6 +143,31 @@ func (s *Store) Load(ctx context.Context, tenant port.Tenant, t *port.Table, id 
 		return port.Row{}, false, err
 	}
 	return rows[0], true, nil
+}
+
+// LoadRows loads rows by identifier, a statement per thousand of them
+// (port.RowBatchReader, compiler plan 0056).
+func (s *Store) LoadRows(ctx context.Context, tenant port.Tenant, t *port.Table, ids []port.Scalar) ([]port.Row, error) {
+	var found []port.Row
+	for part := range slices.Chunk(ids, 1000) {
+		args := make([]any, 0, len(part)+1)
+		args = append(args, string(tenant))
+		marks := make([]string, len(part))
+		for i, id := range part {
+			args = append(args, id)
+			marks[i] = "$" + strconv.Itoa(i+2)
+		}
+		sql := "select " + columns(t) + " from " + tableName(t) + " where tenant = $1 and id in (" + strings.Join(marks, ", ") + ")"
+		err := s.read(ctx, tenant, func(q querier) error {
+			rows, err := s.scan(ctx, q, t, sql, args...)
+			found = append(found, rows...)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return port.InOrder(found, ids), nil
 }
 
 // NextSequence allocates n sequence numbers (port.RowStore); a tenant the
