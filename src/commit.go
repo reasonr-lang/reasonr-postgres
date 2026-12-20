@@ -232,7 +232,7 @@ func (c *committer) put(ctx context.Context, t *port.Table, r port.Row, existed 
 		return unique(err, t)
 	}
 	if n == 0 && !ensure {
-		return port.ErrConflict
+		return fmt.Errorf("%w: %s %v changed since version %d", port.ErrConflict, t.Type, r.ID, version)
 	}
 	return nil
 }

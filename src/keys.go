@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
@@ -196,7 +197,7 @@ func verifyKeys(rows pgx.Rows, need []port.KeyVersion) error {
 	}
 	for _, kv := range need {
 		if v, ok := live[kv.Subject]; !ok || v != kv.Version {
-			return port.ErrConflict
+			return fmt.Errorf("%w: the subject key %s %s changed", port.ErrConflict, kv.Subject.Type, kv.Subject.ID)
 		}
 	}
 	return nil
