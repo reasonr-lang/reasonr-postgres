@@ -68,9 +68,9 @@ var _ port.EventHistory = (*Store)(nil)
 // by the indexes ev_events_entity and ev_history_entity: the entity's own
 // events, then its archived history (position 0).
 func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id []byte, before port.HistoryCursor, limit int) ([]port.EventRecord, error) {
-	own := `select position, seq, name, args, at, coalesce(by, '') as by from ev_events
+	own := `select position, seq, name, args, at, coalesce(by, '') as by, coalesce(sealed::text, '') as sealed from ev_events
 		where tenant = $1 and entity_type = $2 and entity_id = $3::jsonb`
-	archived := `select 0::bigint, seq, name, args, at, '' from ev_history
+	archived := `select 0::bigint, seq, name, args, at, '', '' from ev_history
 		where tenant = $1 and entity_type = $2 and entity_id = $3::jsonb`
 	args := []any{string(tenant), typ, string(id)}
 	if before != (port.HistoryCursor{}) {
@@ -78,7 +78,7 @@ func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id 
 		archived += ` and (0::bigint, seq) < ($4, $5)`
 		args = append(args, int64(before.Position), before.Seq)
 	}
-	q := `select position, seq, name, args::text, at, by from (` + own + ` union all ` + archived + `) e
+	q := `select position, seq, name, args::text, at, by, sealed from (` + own + ` union all ` + archived + `) e
 		order by position desc, seq desc limit ` + strconv.Itoa(limit)
 	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
@@ -88,16 +88,20 @@ func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id 
 	var out []port.EventRecord
 	for rows.Next() {
 		var (
-			pos           int64
-			seq           int
-			name, arg, by string
-			at            time.Time
+			pos                   int64
+			seq                   int
+			name, arg, by, sealed string
+			at                    time.Time
 		)
-		if err := rows.Scan(&pos, &seq, &name, &arg, &at, &by); err != nil {
+		if err := rows.Scan(&pos, &seq, &name, &arg, &at, &by, &sealed); err != nil {
 			return nil, err
 		}
-		out = append(out, port.EventRecord{Tenant: tenant, Position: port.Position(pos), Seq: seq,
-			Type: typ, ID: id, Name: name, Args: []byte(arg), At: at.UTC(), By: by})
+		r := port.EventRecord{Tenant: tenant, Position: port.Position(pos), Seq: seq,
+			Type: typ, ID: id, Name: name, Args: []byte(arg), At: at.UTC(), By: by}
+		if sealed != "" {
+			r.Sealed = []byte(sealed) // the ciphertexts of its personal arguments (compiler plan 0051)
+		}
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }

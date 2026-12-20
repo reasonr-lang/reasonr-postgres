@@ -107,6 +107,7 @@ func (s *Store) DropContext(ctx context.Context, tenant port.Tenant, cx string) 
 				"delete from rt_sequences where tenant = $1 and type like $2",
 				"delete from ev_events where tenant = $1 and entity_type like $2",
 				"delete from ev_history where tenant = $1 and entity_type like $2",
+				"delete from ev_calls where tenant = $1 and entity_type like $2",
 			} {
 				if _, err := tx.Exec(ctx, q, string(tenant), typed); err != nil {
 					return err
