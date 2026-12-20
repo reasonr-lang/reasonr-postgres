@@ -175,3 +175,21 @@ func TestHubLarge(t *testing.T) {
 		t.Error("the large message is stored as plain text")
 	}
 }
+
+// TestConcurrentStart: instances starting at once on a new schema make its
+// system tables in turn.
+func TestConcurrentStart(t *testing.T) {
+	pool := testPool(t, false)
+	errs := make(chan error, 8)
+	for range 8 {
+		go func() {
+			_, err := New(pool, Options{}).LastSchema(context.Background(), "base")
+			errs <- err
+		}()
+	}
+	for range 8 {
+		if err := <-errs; err != nil {
+			t.Fatalf("a concurrent start: %v", err)
+		}
+	}
+}

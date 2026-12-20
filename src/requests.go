@@ -34,6 +34,7 @@ create table if not exists rt_requests (
 drop index if exists rt_requests_due;
 alter table rt_requests drop column if exists dead;
 create index if not exists rt_requests_next on rt_requests (next_at, seq);
+alter table rt_requests add column if not exists trace text; -- the traceparent of the call that sent it (compiler plan 0048)
 `
 
 // insertRequests writes the external requests of a unit of work with the
@@ -51,9 +52,9 @@ func (c *committer) insertRequests(ctx context.Context, pos port.Position) error
 		if r.Timer != nil {
 			timer = *r.Timer
 		}
-		b.Queue(`insert into rt_requests (tenant, key, position, at, next_at, system, request, args, sealed, timer)
-			values ($1, $2, $3, $4, 0, $5, $6, $7, $8, $9) on conflict do nothing`,
-			string(c.tenant), r.Key, int64(pos), c.u.Now.UnixNano(), r.System, r.Request, r.Args, nullJSON(r.Sealed), timer)
+		b.Queue(`insert into rt_requests (tenant, key, position, at, next_at, system, request, args, sealed, timer, trace)
+			values ($1, $2, $3, $4, 0, $5, $6, $7, $8, $9, nullif($10, '')) on conflict do nothing`,
+			string(c.tenant), r.Key, int64(pos), c.u.Now.UnixNano(), r.System, r.Request, r.Args, nullJSON(r.Sealed), timer, r.Trace)
 	}
 	return c.tx.SendBatch(ctx, &b).Close()
 }
@@ -72,7 +73,7 @@ func (s *Store) LeaseRequests(ctx context.Context, now time.Time, limit int, ttl
 	update rt_requests q set next_at = $3, attempts = q.attempts + 1
 	from due where q.tenant = due.tenant and q.key = due.key
 	returning q.tenant, q.key, q.seq, q.position, q.at, q.attempts, q.system, q.request, q.args, q.sealed, q.timer is not null,
-		(select t.fire_at from rt_timers t where t.tenant = q.tenant and t.id = q.timer)`,
+		(select t.fire_at from rt_timers t where t.tenant = q.tenant and t.id = q.timer), coalesce(q.trace, '')`,
 		now.UnixNano(), limit, now.Add(ttl).UnixNano())
 	if err != nil {
 		return nil, err
@@ -89,7 +90,7 @@ func (s *Store) LeaseRequests(ctx context.Context, now time.Time, limit int, ttl
 		var hasTimer bool
 		var fireAt *int64
 		if err := rows.Scan(&tenant, &r.Request.Key, &r.seq, &position, &at, &r.Attempts, &r.Request.System, &r.Request.Request,
-			&r.Request.Args, &r.Request.Sealed, &hasTimer, &fireAt); err != nil {
+			&r.Request.Args, &r.Request.Sealed, &hasTimer, &fireAt, &r.Request.Trace); err != nil {
 			rows.Close()
 			return nil, err
 		}

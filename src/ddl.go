@@ -129,6 +129,7 @@ create table if not exists ev_events (   -- the event store (port.EventLog)
 );
 create index if not exists ev_events_entity on ev_events (tenant, entity_type, entity_id, position, seq);
 alter table ev_events add column if not exists sealed jsonb; -- ciphertexts of personal arguments
+alter table ev_events add column if not exists by text;      -- who made the unit of work (compiler plan 0049)
 create table if not exists ev_history (  -- the archived history of an import (port.HistoryArchive, RFC §32)
   tenant      text        not null,
   seq         int         not null,     -- the number in the order of time, from 1
@@ -164,6 +165,28 @@ create table if not exists rt_features (     -- feature flag rollout (RFC §23.4
   role    text not null default '',
   actor   text not null default '',          -- Ordering.Customer:<id>
   primary key (feature, tenant, role, actor)
+);
+create table if not exists rt_telemetry (     -- the logs' and traces' run-time switches (compiler plan 0048)
+  key        text        not null,           -- logs.level, traces.sample
+  tenant     text        not null default '', -- '' — every tenant
+  context    text        not null default '',
+  method     text        not null default '', -- Context.Type.Method
+  value      text        not null,
+  expires    timestamptz,                    -- null — never
+  primary key (key, tenant, context, method)
+);
+create table if not exists rt_telemetry_log (  -- their journal
+  id         bigserial   primary key,
+  at         timestamptz not null,
+  by         text        not null,
+  key        text        not null,
+  tenant     text        not null,
+  context    text        not null,
+  method     text        not null,
+  value      text        not null,
+  old        text        not null,
+  reset      boolean     not null,
+  expires    timestamptz
 );
 create table if not exists rt_feature_log (  -- the rollout change log
   id         bigserial   primary key,
@@ -202,9 +225,22 @@ type execer interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// ensureRuntime runs the system tables' DDL unless it ran already, and marks it.
+// ensureRuntime runs the system tables' DDL unless it ran already, and
+// marks it; q is a transaction.
 func ensureRuntime(ctx context.Context, q execer) error {
 	var mark *string
+	if err := q.QueryRow(ctx, "select obj_description(to_regclass('rt_schema_versions'), 'pg_class')").Scan(&mark); err != nil {
+		return err
+	}
+	if mark != nil && *mark == runtimeMark {
+		return nil
+	}
+	// Instances starting at once on a new database run it in turn (the
+	// lock is held to the end of the transaction, re-entrant in one), and
+	// the one that waited finds it ran.
+	if _, err := q.Exec(ctx, "select pg_advisory_xact_lock($1)", int64(ddlLock)); err != nil {
+		return err
+	}
 	if err := q.QueryRow(ctx, "select obj_description(to_regclass('rt_schema_versions'), 'pg_class')").Scan(&mark); err != nil {
 		return err
 	}
