@@ -38,6 +38,8 @@ type Store struct {
 	notifyCh   chan struct{}
 	notifyStop context.CancelFunc
 
+	listener outboxListener // the waiters' LISTEN (effects.go)
+
 	ddlMu   sync.Mutex
 	ddlDone bool // the system tables are created (runtimeTables)
 }
@@ -86,6 +88,14 @@ func (s *Store) Close() error {
 	s.notifyOnce.Do(func() {}) // the notifier will not start anymore
 	if s.notifyStop != nil {
 		s.notifyStop()
+	}
+	s.listener.mu.Lock()
+	s.listener.closed = true
+	stop, done := s.listener.stop, s.listener.done
+	s.listener.mu.Unlock()
+	if stop != nil {
+		stop()
+		<-done
 	}
 	s.pool.Close()
 	return nil

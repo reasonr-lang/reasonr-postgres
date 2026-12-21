@@ -3,6 +3,7 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -190,6 +191,44 @@ func TestConcurrentStart(t *testing.T) {
 	for range 8 {
 		if err := <-errs; err != nil {
 			t.Fatalf("a concurrent start: %v", err)
+		}
+	}
+}
+
+// TestWaitersHoldNoConnection: the outbox's waiters share one listener of
+// their own, so a small pool still serves the commands (a pool of four,
+// three waiters and the hub's listener, left a command none for 15 s).
+func TestWaitersHoldNoConnection(t *testing.T) {
+	ctx := context.Background()
+	cfg := testPool(t, false).Config()
+	cfg.MaxConns = 2
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	s := New(pool, Options{})
+	defer s.Close()
+	if _, err := s.LastSchema(ctx, "base"); err != nil {
+		t.Fatal(err)
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel() // before the pool closes: it waits for what a waiter holds
+	errs := make(chan error, 3)
+	for range 3 {
+		go func() { errs <- s.Wait(wctx, 1<<62) }()
+	}
+	time.Sleep(200 * time.Millisecond)
+	qctx, qcancel := context.WithTimeout(ctx, 2*time.Second)
+	defer qcancel()
+	var one int
+	if err := pool.QueryRow(qctx, "select 1").Scan(&one); err != nil {
+		t.Fatalf("a query beside three waiters: %v", err)
+	}
+	cancel()
+	for range 3 {
+		if err := <-errs; !errors.Is(err, context.Canceled) {
+			t.Fatalf("a waiter: %v", err)
 		}
 	}
 }
