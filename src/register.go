@@ -7,8 +7,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/tycheg/reasonr-engine/port"
-	"github.com/tycheg/reasonr-engine/port/registry"
+	"github.com/reasonr-lang/reasonr-engine/port"
+	"github.com/reasonr-lang/reasonr-engine/port/registry"
 )
 
 // Registration in the engine registry (engine.yaml):

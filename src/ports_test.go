@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/tycheg/reasonr-engine/port"
-	"github.com/tycheg/reasonr-engine/port/porttest"
+	"github.com/reasonr-lang/reasonr-engine/port"
+	"github.com/reasonr-lang/reasonr-engine/port/porttest"
 )
 
 // The byte-level conformance suites of the contract (port/porttest), in a

@@ -13,8 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/tycheg/reasonr-engine/port"
-	"github.com/tycheg/reasonr-engine/port/porttest"
+	"github.com/reasonr-lang/reasonr-engine/port"
+	"github.com/reasonr-lang/reasonr-engine/port/porttest"
 )
 
 // Tests on a live PostgreSQL: the address is REASONR_TEST_POSTGRES

@@ -2,10 +2,10 @@
 
 The ReasonR engine adapters on PostgreSQL (on `pgx`): the main store, asynchronous projections, timers, the outbox, external requests waiting to be sent, idempotency keys, personal data keys, the event store, the forget log, feature flag rollout, effect stream coordination and the link of the notification hub on LISTEN/NOTIFY (it carries the engine's messages between instances as bytes). The adapters see the engine only through `port` and `registry`. Several `reasonrd` instances work on one database.
 
-The standard `reasonrd` distribution ([reasonr-engine](https://github.com/tycheg/reasonr-engine)) includes the adapters. A server of your own imports the package:
+The standard `reasonrd` distribution ([reasonr-engine](https://github.com/reasonr-lang/reasonr-engine)) includes the adapters. A server of your own imports the package:
 
 ```go
-import _ "github.com/tycheg/reasonr-postgres/src" // stores: { type: postgres }, notifications.hub: { type: postgres }
+import _ "github.com/reasonr-lang/reasonr-postgres/src" // stores: { type: postgres }, notifications.hub: { type: postgres }
 ```
 
 ## Contracts

@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tycheg/reasonr-engine/port"
-	"github.com/tycheg/reasonr-engine/port/porttest"
+	"github.com/reasonr-lang/reasonr-engine/port"
+	"github.com/reasonr-lang/reasonr-engine/port/porttest"
 )
 
 // TestPlans: the plans of engine.yaml choose the access method of an
