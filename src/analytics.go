@@ -19,7 +19,8 @@ import (
 // an_<tenant> — so no table holds two tenants' rows and a tenant's BI user
 // can be given its schema alone; a table per entity type, a row per event:
 // _pos and _seq (its key: a repeated batch adds nothing), _event, _id,
-// _at, then a column per field of its events. _applied keeps the position
+// _at, _by (who made the unit of work: committedBy), then a column per
+// field of its events. _applied keeps the position
 // the rows were written up to. A BRIN index on _at keeps a range of time
 // cheap to read; the rows only ever grow.
 
@@ -123,7 +124,9 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 		for _, t := range l.Tables {
 			name := anTable(tenant, t.Type)
 			stmts = append(stmts, "create table if not exists "+name+` (_pos bigint not null, _seq integer not null, _event text not null, _id `+
-				kindType(t.ID)+` not null, _at timestamptz not null, primary key (_pos, _seq))`)
+				kindType(t.ID)+` not null, _at timestamptz not null, _by text, primary key (_pos, _seq))`,
+				// A table made before committedBy (0.8.1) gets the column.
+				"alter table "+name+" add column if not exists _by text")
 			// The columns in one statement: a new tenant's tables take one
 			// round trip each, not one per field.
 			if len(t.Columns) > 0 {
@@ -310,7 +313,7 @@ func (s *Store) AppendAnalytics(ctx context.Context, b *port.AnalyticsBatch) err
 
 // queueRows inserts rows of one table, a statement per row.
 func queueRows(batch *pgx.Batch, rows port.AnalyticsRows) {
-	cols := []string{"_pos", "_seq", "_event", "_id", "_at"}
+	cols := []string{"_pos", "_seq", "_event", "_id", "_at", "_by"}
 	for _, c := range rows.Table.Columns {
 		cols = append(cols, pgx.Identifier{c.Name}.Sanitize())
 	}
@@ -321,7 +324,11 @@ func queueRows(batch *pgx.Batch, rows port.AnalyticsRows) {
 	q := "insert into " + anTable(rows.Tenant, rows.Table.Type) + " (" + strings.Join(cols, ", ") + ") values (" + strings.Join(ph, ", ") +
 		") on conflict do nothing"
 	for _, r := range rows.Rows {
-		args := []any{int64(r.Position), r.Seq, r.Event, sqlValue(rows.Table.ID, false, r.ID), r.At}
+		var by any
+		if r.By != "" {
+			by = r.By
+		}
+		args := []any{int64(r.Position), r.Seq, r.Event, sqlValue(rows.Table.ID, false, r.ID), r.At, by}
 		for i, c := range rows.Table.Columns {
 			var v port.Scalar
 			if i < len(r.Values) {
@@ -735,6 +742,8 @@ func (b *aggSQL) expr(e *port.AggExpr) (string, error) {
 			return "_event", nil
 		case "committedAt":
 			return "_at", nil
+		case "committedBy":
+			return "_by", nil
 		}
 		if strings.HasPrefix(e.Column, "@") {
 			if b.q.Table.ScopeColumn(e.Column[1:]) == nil {
