@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tycheg/reasonr-engine/port"
-	"github.com/tycheg/reasonr-engine/port/porttest"
+	"github.com/reasonr-lang/reasonr-engine/port"
+	"github.com/reasonr-lang/reasonr-engine/port/porttest"
 )
 
 // TestCalls: the call journal (compiler plan 0051, G1) keeps a unit's call

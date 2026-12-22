@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tycheg/reasonr-engine/port"
-	"github.com/tycheg/reasonr-engine/port/porttest"
+	"github.com/reasonr-lang/reasonr-engine/port"
+	"github.com/reasonr-lang/reasonr-engine/port/porttest"
 )
 
 // TestUniqueDuplicates: a unique index added over rows with repeated keys
