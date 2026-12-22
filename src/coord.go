@@ -29,6 +29,25 @@ func (s *Store) SetCursor(ctx context.Context, consumer string, pos port.Positio
 	return err
 }
 
+// Cursors lists the cursors whose consumers begin with prefix (port.CursorLister).
+func (s *Store) Cursors(ctx context.Context, prefix string) (map[string]port.Position, error) {
+	rows, err := s.pool.Query(ctx, "select consumer, position from rt_cursors where starts_with(consumer, $1)", prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]port.Position{}
+	for rows.Next() {
+		var c string
+		var pos int64
+		if err := rows.Scan(&c, &pos); err != nil {
+			return nil, err
+		}
+		out[c] = port.Position(pos)
+	}
+	return out, rows.Err()
+}
+
 // Acquire takes or extends a lease (port.Coordinator).
 func (s *Store) Acquire(ctx context.Context, name, holder string, now time.Time, ttl time.Duration) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `insert into rt_leases (name, holder, until) values ($1, $2, $3)
