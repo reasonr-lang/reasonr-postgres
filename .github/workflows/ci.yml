@@ -52,7 +52,7 @@ jobs:
         run: make test-race
       - name: the coverage and the tests' numbers for the badges (plan 0061, C3)
         if: github.ref == 'refs/heads/main' && matrix.postgres == '19'
-        run: go test -coverprofile=cover.out -json ./... > test.json
+        run: go test -coverpkg=./... -coverprofile=cover.out -json ./... > test.json
       - uses: reasonr-lang/reasonr-site/.github/actions/status@main
         if: github.ref == 'refs/heads/main' && matrix.postgres == '19'
         with:
