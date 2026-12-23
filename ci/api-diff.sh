@@ -28,6 +28,16 @@ for dir in "$@"; do
 	mod=$(cd "$root/$dir" && GOWORK=off go list -m)
 	tmp=$(mktemp -d)
 	git -C "$root" worktree add -q --detach "$tmp/old" "$tag"
+	old=$(cd "$tmp/old/$dir" && GOWORK=off go list -m)
+	if [ "$old" != "$mod" ]; then
+		# The module moved (github.com/reasonr-lang, compiler plan 0062):
+		# every name differs across the move; the release's plan compares
+		# the APIs across it.
+		echo "$mod: moved from $old since $tag, no API diff across the move"
+		git -C "$root" worktree remove --force "$tmp/old"
+		rm -rf "$tmp"
+		continue
+	fi
 	(cd "$tmp/old/$dir" && GOWORK=off GOFLAGS=-mod=mod "$apidiff" -m -w "$tmp/old.api" "$mod")
 	work=${GOWORK:-}
 	if ! (cd "$root/$dir" && go list -m 2>/dev/null | grep -qx "$mod"); then
