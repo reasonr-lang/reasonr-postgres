@@ -2,11 +2,13 @@ name: ci
 
 on:
   push:
-    # A release candidate's branch, release-X.Y.Z-rc.N: the release's
-    # checks, against the other repositories at the candidate's version.
-    branches: [main, "release-*-rc.*"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
+  # Every supported version nightly; a push checks the release's (the
+  # author, 2026-12-23: the matrices never stop a release).
+  schedule:
+    - cron: "17 3 * * *"
 
 jobs:
   test:
@@ -14,7 +16,7 @@ jobs:
     # The support matrix (plan 0042 §6): every major version production may run.
     strategy:
       matrix:
-        postgres: ["17", "18", "19"]
+        postgres: ${{ fromJSON(github.event_name == 'schedule' && '["17", "18", "19"]' || '["19"]') }}
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}

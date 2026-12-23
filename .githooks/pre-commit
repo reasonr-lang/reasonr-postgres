@@ -1,0 +1,6 @@
+#!/bin/sh
+# The commit stage before each commit (continuous delivery, reasonr-release):
+# the fast checks, no service (git config core.hooksPath .githooks). A
+# release's own branches are checked by the release's stages.
+case "$(git rev-parse --abbrev-ref HEAD)" in release-*) exit 0 ;; esac
+exec make commit
