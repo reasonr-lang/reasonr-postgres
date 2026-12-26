@@ -72,9 +72,10 @@ var _ port.EventHistory = (*Store)(nil)
 // by the indexes ev_events_entity and ev_history_entity: the entity's own
 // events, then its archived history (position 0).
 func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id []byte, before port.HistoryCursor, limit int) ([]port.EventRecord, error) {
-	own := `select position, seq, name, args, at, coalesce(by, '') as by, coalesce(sealed::text, '') as sealed from ev_events
+	own := `select position, seq, name, args, at, coalesce(by, '') as by, coalesce(sealed::text, '') as sealed,
+		null::timestamptz as moved, false as reconstructed from ev_events
 		where tenant = $1 and entity_type = $2 and entity_id = $3::jsonb`
-	archived := `select 0::bigint, seq, name, args, at, '', '' from ev_history
+	archived := `select 0::bigint, seq, name, args, at, coalesce(by, ''), '', moved, reconstructed from ev_history
 		where tenant = $1 and entity_type = $2 and entity_id = $3::jsonb`
 	args := []any{string(tenant), typ, string(id)}
 	if before != (port.HistoryCursor{}) {
@@ -82,7 +83,7 @@ func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id 
 		archived += ` and (0::bigint, seq) < ($4, $5)`
 		args = append(args, int64(before.Position), before.Seq)
 	}
-	q := `select position, seq, name, args::text, at, by, sealed from (` + own + ` union all ` + archived + `) e
+	q := `select position, seq, name, args::text, at, by, sealed, moved, reconstructed from (` + own + ` union all ` + archived + `) e
 		order by position desc, seq desc limit ` + strconv.Itoa(limit)
 	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
@@ -96,12 +97,17 @@ func (s *Store) History(ctx context.Context, tenant port.Tenant, typ string, id 
 			seq                   int
 			name, arg, by, sealed string
 			at                    time.Time
+			moved                 *time.Time
+			reconstructed         bool
 		)
-		if err := rows.Scan(&pos, &seq, &name, &arg, &at, &by, &sealed); err != nil {
+		if err := rows.Scan(&pos, &seq, &name, &arg, &at, &by, &sealed, &moved, &reconstructed); err != nil {
 			return nil, err
 		}
 		r := port.EventRecord{Tenant: tenant, Position: port.Position(pos), Seq: seq,
-			Type: typ, ID: id, Name: name, Args: []byte(arg), At: at.UTC(), By: by}
+			Type: typ, ID: id, Name: name, Args: []byte(arg), At: at.UTC(), By: by, Reconstructed: reconstructed}
+		if moved != nil {
+			r.Moved = moved.UTC()
+		}
 		if sealed != "" {
 			r.Sealed = []byte(sealed) // the ciphertexts of its personal arguments (compiler plan 0051)
 		}
@@ -117,9 +123,13 @@ var _ port.HistoryArchive = (*Store)(nil)
 func (s *Store) ArchiveEvents(ctx context.Context, events []port.EventRecord) error {
 	b := &pgx.Batch{}
 	for _, e := range events {
-		b.Queue(`insert into ev_history (tenant, seq, entity_type, entity_id, name, args, at)
-			values ($1, $2, $3, $4, $5, $6, $7) on conflict do nothing`,
-			string(e.Tenant), e.Seq, e.Type, e.ID, e.Name, e.Args, e.At)
+		var moved *time.Time
+		if !e.Moved.IsZero() {
+			moved = &e.Moved
+		}
+		b.Queue(`insert into ev_history (tenant, seq, entity_type, entity_id, name, args, at, by, moved, reconstructed)
+			values ($1, $2, $3, $4, $5, $6, $7, nullif($8, ''), $9, $10) on conflict do nothing`,
+			string(e.Tenant), e.Seq, e.Type, e.ID, e.Name, e.Args, e.At, e.By, moved, e.Reconstructed)
 		if b.Len() == 1000 {
 			if err := s.pool.SendBatch(ctx, b).Close(); err != nil {
 				return err
@@ -136,22 +146,29 @@ func (s *Store) ArchiveEvents(ctx context.Context, events []port.EventRecord) er
 // ArchivedEvents passes a tenant's archived history in the order of the
 // numbers (port.HistoryArchive).
 func (s *Store) ArchivedEvents(ctx context.Context, tenant port.Tenant, fn func(port.EventRecord) error) error {
-	rows, err := s.pool.Query(ctx, `select seq, entity_type, entity_id::text, name, args::text, at from ev_history
-		where tenant = $1 order by seq`, string(tenant))
+	rows, err := s.pool.Query(ctx, `select seq, entity_type, entity_id::text, name, args::text, at, coalesce(by, ''), moved, reconstructed
+		from ev_history where tenant = $1 order by seq`, string(tenant))
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			seq                 int
-			typ, id, name, args string
-			at                  time.Time
+			seq                     int
+			typ, id, name, args, by string
+			at                      time.Time
+			moved                   *time.Time
+			reconstructed           bool
 		)
-		if err := rows.Scan(&seq, &typ, &id, &name, &args, &at); err != nil {
+		if err := rows.Scan(&seq, &typ, &id, &name, &args, &at, &by, &moved, &reconstructed); err != nil {
 			return err
 		}
-		if err := fn(port.EventRecord{Tenant: tenant, Seq: seq, Type: typ, ID: []byte(id), Name: name, Args: []byte(args), At: at.UTC()}); err != nil {
+		r := port.EventRecord{Tenant: tenant, Seq: seq, Type: typ, ID: []byte(id), Name: name, Args: []byte(args), At: at.UTC(),
+			By: by, Reconstructed: reconstructed}
+		if moved != nil {
+			r.Moved = moved.UTC()
+		}
+		if err := fn(r); err != nil {
 			return err
 		}
 	}

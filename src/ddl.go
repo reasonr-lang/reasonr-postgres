@@ -168,6 +168,12 @@ create table if not exists ev_history (  -- the archived history of an import (p
   primary key (tenant, seq)
 );
 create index if not exists ev_history_entity on ev_history (tenant, entity_type, entity_id, seq);
+-- who made an archived event in its source, when an import brought it,
+-- whether it was made of a fact the source kept only as a state (compiler
+-- plan 0068)
+alter table ev_history add column if not exists by text;
+alter table ev_history add column if not exists moved timestamptz;
+alter table ev_history add column if not exists reconstructed bool not null default false;
 create table if not exists rt_hub_payloads (
   id         bigserial primary key,
   payload    bytea       not null,
